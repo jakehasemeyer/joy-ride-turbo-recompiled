@@ -82,7 +82,7 @@ index d181b3e..3a1986a 100644
      {"Numpad1", VirtualKey::kNumpad1},
      {"Numpad2", VirtualKey::kNumpad2},
 diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
-index a066733..9da5b5f 100644
+index a066733..0a37430 100644
 --- a/src/gpu/xenos/command_processor.cpp
 +++ b/src/gpu/xenos/command_processor.cpp
 @@ -11,10 +11,15 @@
@@ -169,7 +169,7 @@ index a066733..9da5b5f 100644
        if (!draw_succeeded) {
          auto vgt_output_path_cntl = register_file_->Get<xenos::reg::VGT_OUTPUT_PATH_CNTL>();
          auto vgt_hos_cntl = register_file_->Get<xenos::reg::VGT_HOS_CNTL>();
-@@ -1542,4 +1573,912 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader,
+@@ -1542,4 +1573,915 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader,
    return true;
  }
  
@@ -659,7 +659,8 @@ index a066733..9da5b5f 100644
 +          }
 +        }
 +      }
-+      if (memexport_used && stream_bytes >= 16 && stream_bytes <= 4096) {
++      // Only inspect actual bone-matrix stream (slot 94), not small vertex submeshes on slot 95.
++      if (memexport_used && slot == 94 && stream_bytes >= 16 && stream_bytes <= 4096) {
 +        if (const void* ptr = GetPhysicalToEndForRead(physical_memory_, stream_addr)) {
 +          const u32 num_dwords = stream_bytes >> 2;
 +          const u32* dwords = reinterpret_cast<const u32*>(ptr);
@@ -707,7 +708,8 @@ index a066733..9da5b5f 100644
 +      f32 dst_max = -FLT_MAX;
 +      u32 range_bad = 0;
 +      std::string range_detail;
-+      if (dst_bytes >= 16) {
++      // Only inspect memexport destination floats in guest RAM when GPU->CPU readback is enabled.
++      if (dst_bytes >= 16 && GetXenosSettings().readback_memexport.Get()) {
 +        if (const void* ptr = GetPhysicalToEndForRead(physical_memory_, dst_addr)) {
 +          const u32 total_dwords = dst_bytes >> 2;
 +          const u32 step = std::max<u32>(1u, total_dwords / 2048u);
@@ -786,7 +788,8 @@ index a066733..9da5b5f 100644
 +      f32 v[4];
 +      std::memcpy(v, &regs.values[alu_base + reg_c * 4], sizeof(v));
 +      bool bad = false;
-+      for (int k = 0; k < 4; ++k) {
++      const int k_max = (c == 0) ? 2 : 4;
++      for (int k = 0; k < k_max; ++k) {
 +        if (!std::isfinite(v[k]) || std::fabs(v[k]) > 1.0e7f) {
 +          bad = true;
 +          break;

@@ -24,6 +24,18 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Lockstep VBlank delivery directly to D3DDevice_Swap (2 VBlanks per rendered frame).
+// Prevents the VBlank-driven simulation/camera thread (sub_82513C80) from running ahead of
+// or mutating transforms mid-frame while the render thread (sub_82390900) is drawing.
+std::atomic<int> g_jrt_vblank_tokens{2};
+std::atomic<rex::u64> g_jrt_last_swap_us{0};
+
+rex::u64 NowMicros() {
+  return static_cast<rex::u64>(
+      std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch())
+          .count());
+}
+
 struct TelemetryState {
   bool initialized = false;
   bool analyze_enabled = false;
@@ -127,29 +139,33 @@ REX_HOOK_RAW(sub_82390328) {
 }
 
 // Hook VBlank interrupt callback (sub_8230EE60):
-// When gpu.vsync=false, ReXGlue fires VBlank callbacks at 1000 Hz, which drives Joy Ride Turbo's
-// VBlank-synced Havok physics thread (sub_82513C80, runs every 2nd VBlank) at ~500 Hz instead of
-// target_fps. Pace VBlank delivery to 2 * sim_fps Hz (60 Hz at 30 FPS, 240 Hz at 120 FPS,
-// 288 Hz at 144 FPS) so Havok steps at exactly sim_fps Hz matching the patched 1/sim_fps timestep.
+// On Xbox 360, Joy Ride Turbo runs strictly 2 VBlanks per rendered frame (sub_82513C80 ticks on
+// every 2nd VBlank). Driving VBlank on a decoupled wall-clock timer caused the simulation/camera
+// thread to overwrite transforms mid-frame whenever GPU FPS drifted below target_fps (e.g. 4K),
+// causing severe frame-to-frame camera/world misalignment and object popping.
+// Instead, grant exactly 2 VBlank tokens on each D3DDevice_Swap so simulation and rendering stay
+// 1:1 lockstepped, with a 60 Hz fallback when no Swap has occurred for > 50 ms (boot/loading).
 REX_HOOK_RAW(sub_8230EE60) {
-  const double target_fps = g_jrt_target_fps.load(std::memory_order_relaxed);
-  const double vblank_hz = 2.0 * ((target_fps > 0.0) ? target_fps : 120.0);
-  const auto period = std::chrono::duration_cast<Clock::duration>(
-      std::chrono::duration<double>(1.0 / vblank_hz));
-  static Clock::time_point s_next_vblank{};
-  auto now = Clock::now();
-  if (s_next_vblank == Clock::time_point{}) {
-    s_next_vblank = now + period;
-  } else {
-    if (now < s_next_vblank) {
+  int cur = g_jrt_vblank_tokens.load(std::memory_order_acquire);
+  while (cur > 0) {
+    if (g_jrt_vblank_tokens.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                  std::memory_order_acquire)) {
+      __imp__sub_8230EE60(ctx, base);
       return;
     }
-    s_next_vblank += period;
-    if (now > s_next_vblank + period * 4) {
-      s_next_vblank = now + period;
+  }
+
+  // Fallback during startup/loading screens when D3DDevice_Swap is not being called.
+  const rex::u64 now_us = NowMicros();
+  const rex::u64 last_swap = g_jrt_last_swap_us.load(std::memory_order_acquire);
+  if (last_swap == 0 || (now_us > last_swap && (now_us - last_swap) > 50000ull)) {
+    static std::atomic<rex::u64> s_last_fallback_us{0};
+    rex::u64 prev = s_last_fallback_us.load(std::memory_order_relaxed);
+    if (now_us >= prev + 16667ull &&
+        s_last_fallback_us.compare_exchange_strong(prev, now_us, std::memory_order_acq_rel)) {
+      __imp__sub_8230EE60(ctx, base);
     }
   }
-  __imp__sub_8230EE60(ctx, base);
 }
 
 // Hook PhysicsWorld::Step (sub_826F8EF0):
@@ -307,6 +323,11 @@ REX_HOOK_RAW(sub_825D2E58) {
   }
 
   __imp__sub_825D2E58(ctx, base);
+
+  // Release exactly 2 VBlanks right after frame submission so physics/camera stay in strict
+  // 1:1 lockstep with rendered frames and never mutate transforms mid-frame.
+  g_jrt_last_swap_us.store(NowMicros(), std::memory_order_release);
+  g_jrt_vblank_tokens.store(2, std::memory_order_release);
 
   // Precision host frame pacer aligned with the patched simulation timestep.
   // Keeps 2D menus, 3D garage, and races locked smoothly to target_fps (default 120 FPS).
