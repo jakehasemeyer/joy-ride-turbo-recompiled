@@ -1,0 +1,33 @@
+# Recompiled game code & build outputs (generated locally from user's own dump)
+generated/
+out/
+build/
+
+# Never commit copyrighted Xbox 360 game dumps, extracted assets, or compiled binaries
+extracted/
+game/
+thirdparty/
+tools/rexglue-sdk*/
+*.xex
+*.bpk
+*.iso
+*.xcp
+*.exe
+*.dll
+*.lib
+*.bin
+
+# Runtime logs, vertex dumps, and personal user settings
+logs/
+vertex_dumps/
+builder/builder_controls.ini
+jrt_controls.ini
+jrt_avatar.bin
+*.log
+*.csv
+*.jsonl
+*.pdb
+*.dmp
+.vs/
+.vscode/
+CMakeUserPresets.json

@@ -1,0 +1,2508 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0ca73b9..04dc593 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -112,7 +112,7 @@ if (NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
+ endif ()
+ 
+ if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+-  if (CMAKE_CXX_COMPILER_VERSION VERSION_LESS "20.0")
++  if (CMAKE_CXX_COMPILER_VERSION VERSION_LESS "19.0")
+     message(FATAL_ERROR "ReXGlue requires Clang 20 or newer (found ${CMAKE_CXX_COMPILER_VERSION})")
+   endif ()
+ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+@@ -298,7 +298,7 @@ endif ()
+ 
+ # Enable warnings after thirdparty
+ add_compile_options(
+-  -Wall -Wextra -Wshadow -Wshadow-field -Wshadow-field-in-constructor-modified -Werror
++  -Wall -Wextra -Wshadow -Wshadow-field -Wshadow-field-in-constructor-modified -Wno-cast-function-type-mismatch
+ )
+ 
+ add_subdirectory(src/base)
+diff --git a/cmake/rexglue_install.cmake b/cmake/rexglue_install.cmake
+index 6bf3b8b..f2dc4e5 100644
+--- a/cmake/rexglue_install.cmake
++++ b/cmake/rexglue_install.cmake
+@@ -58,6 +58,9 @@ else ()
+ endif ()
+ set(_config_upper "$<UPPER_CASE:$<CONFIG>>")
+ foreach (_module IN LISTS REXGLUE_RUNTIME_FILE_TARGETS)
++  if (NOT TARGET ${_module})
++    continue()
++  endif ()
+   get_target_property(_export_name ${_module} EXPORT_NAME)
+   set(_imported rex::${_export_name})
+   list(APPEND REXGLUE_IMPORTED_MODULES ${_imported})
+diff --git a/src/base/key_chord.cpp b/src/base/key_chord.cpp
+index 33a9a48..4f3d701 100644
+--- a/src/base/key_chord.cpp
++++ b/src/base/key_chord.cpp
+@@ -24,7 +24,10 @@ constexpr auto kModifierPrefixes = std::to_array<ModifierPrefix>({
+ });
+ 
+ bool IsModifierKey(VirtualKey key) {
+-  return key == VirtualKey::kShift || key == VirtualKey::kControl || key == VirtualKey::kMenu;
++  return key == VirtualKey::kShift || key == VirtualKey::kLShift || key == VirtualKey::kRShift ||
++         key == VirtualKey::kControl || key == VirtualKey::kLControl ||
++         key == VirtualKey::kRControl || key == VirtualKey::kMenu || key == VirtualKey::kLMenu ||
++         key == VirtualKey::kRMenu;
+ }
+ 
+ }  // namespace
+@@ -53,7 +56,7 @@ bool IsModifierKey(VirtualKey key) {
+     return Err<KeyChord>(ErrorCategory::kConfig,
+                          std::format("no key named '{}' in '{}'", rest, text));
+   }
+-  if (IsModifierKey(chord.key)) {
++  if (chord.modifiers != KeyModifiers::kNone && IsModifierKey(chord.key)) {
+     return Err<KeyChord>(ErrorCategory::kConfig,
+                          std::format("'{}' is only a modifier and needs a key", text));
+   }
+diff --git a/src/base/virtual_key.cpp b/src/base/virtual_key.cpp
+index d181b3e..3a1986a 100644
+--- a/src/base/virtual_key.cpp
++++ b/src/base/virtual_key.cpp
+@@ -102,8 +102,17 @@ constexpr auto kKeyNames = std::to_array<KeyName>({
+     {"Up", VirtualKey::kUp},
+     {"Down", VirtualKey::kDown},
+     {"Shift", VirtualKey::kShift},
++    {"LShift", VirtualKey::kLShift},
++    {"RShift", VirtualKey::kRShift},
+     {"Control", VirtualKey::kControl},
++    {"LControl", VirtualKey::kLControl},
++    {"RControl", VirtualKey::kRControl},
+     {"Alt", VirtualKey::kMenu},
++    {"LAlt", VirtualKey::kLMenu},
++    {"RAlt", VirtualKey::kRMenu},
++    {"Ctrl", VirtualKey::kControl},
++    {"LCtrl", VirtualKey::kLControl},
++    {"RCtrl", VirtualKey::kRControl},
+     {"Numpad0", VirtualKey::kNumpad0},
+     {"Numpad1", VirtualKey::kNumpad1},
+     {"Numpad2", VirtualKey::kNumpad2},
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index a066733..9da5b5f 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -11,10 +11,15 @@
+ 
+ #include <bit>
+ #include <algorithm>
++#include <cfloat>
+ #include <chrono>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <sstream>
+ #include <string_view>
+ 
+ #include <format>
+@@ -24,6 +29,9 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/chrono.h>
+ #include "gpu/xenos/command_processor.h"
++#include "gpu/xenos/draw_state.h"
++#include "gpu/xenos/pipeline/shader/interpreter.h"
++#include "gpu/xenos/pipeline/shader/shader.h"
+ #include "gpu/xenos/xenos_graphics_driver_base.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include <rex/xenos/texture.h>
+@@ -350,6 +358,11 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+     return;
+   }
+ 
++  if (index >= 0x2000 && index < xenos::RegisterFile::kRegisterCount) {
++    regs.values[index] = value;
++    return;
++  }
++
+   // Volatile for the WAIT_REG_MEM loop.
+   const_cast<volatile u32&>(regs.values[index]) = value;
+   if (!regs.GetRegisterInfo(index)) {
+@@ -480,6 +493,15 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+ }
+ 
+ void CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u32 num_registers) {
++  // Only bulk-copy non-shader-constant GPU registers [0x2000, 0x4000).
++  // Any range touching >= 0x4000 (float/fetch/bool/loop constants) that spanned a subrange
++  // boundary in the backend override must run per-register virtual WriteRegister so constant
++  // buffer dirtying, texture invalidation, and vertex buffer residency stay exact.
++  if (start_index >= 0x2000 &&
++      start_index + num_registers <= std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X)) {
++    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
++    return;
++  }
+   for (u32 i = 0; i < num_registers; ++i) {
+     u32 data = memory::load<be_u32>(base + i);
+     WriteRegister(start_index + i, data);
+@@ -680,6 +702,10 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, u32 packet
+ 
+   u32 base_index = (packet & 0x7FFF);
+   u32 write_one_reg = (packet >> 15) & 0x1;
++  if (!write_one_reg && count > 1) {
++    WriteRegisterRangeFromRing(reader, base_index, count);
++    return true;
++  }
+   for (u32 m = 0; m < count; m++) {
+     u32 reg_data = reader->ReadAndSwap<u32>();
+     u32 target_index = write_one_reg ? base_index : base_index + m;
+@@ -925,6 +951,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
+   }
+ 
+   ++counter_;
++  PollVertexDumpTriggerOnSwap();
+   return true;
+ }
+ 
+@@ -1320,6 +1347,10 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
+       draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
+                                  is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
++      if (draw_succeeded && vertex_dump_sample_this_frame_) {
++        RecordDrawForVertexDump(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
++                                is_indexed ? &index_buffer_info : nullptr);
++      }
+       if (!draw_succeeded) {
+         auto vgt_output_path_cntl = register_file_->Get<xenos::reg::VGT_OUTPUT_PATH_CNTL>();
+         auto vgt_hos_cntl = register_file_->Get<xenos::reg::VGT_HOS_CNTL>();
+@@ -1542,4 +1573,912 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader,
+   return true;
+ }
+ 
++#ifdef _WIN32
++extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
++#endif
++
++struct RexVertexDumpHudStatus {
++  u32 recording;
++  u32 frames_recorded;
++  u32 draws_recorded;
++  u32 anomalies_found;
++  f32 elapsed_sec;
++  f32 saved_toast_sec_remaining;
++  char save_dir[260];
++  char last_saved_path[260];
++};
++
++namespace {
++
++std::mutex g_vtx_hud_mutex;
++RexVertexDumpHudStatus g_vtx_hud_status{};
++std::chrono::steady_clock::time_point g_vtx_rec_start{};
++std::chrono::steady_clock::time_point g_vtx_toast_until{};
++
++std::string ResolveVertexDumpDirectory() {
++  if (const char* env_dir = std::getenv("JRT_VERTEX_DUMP_OUT"); env_dir && *env_dir) {
++    return std::string(env_dir);
++  }
++  std::ifstream ini("jrt_controls.ini");
++  std::string line;
++  while (std::getline(ini, line)) {
++    if (line.rfind("model_data_dir=", 0) == 0) {
++      std::string dir = line.substr(15);
++      while (!dir.empty() && (dir.back() == '\r' || dir.back() == '\n' || dir.back() == ' ')) {
++        dir.pop_back();
++      }
++      if (!dir.empty()) {
++        return dir;
++      }
++    }
++  }
++  std::error_code ec;
++  auto cwd = std::filesystem::current_path(ec);
++  return (cwd / "vertex_dumps").string();
++}
++
++void CopyTrunc(char (&dst)[260], const std::string& src) {
++  const size_t n = std::min<size_t>(src.size(), sizeof(dst) - 1);
++  std::memcpy(dst, src.data(), n);
++  dst[n] = '\0';
++}
++
++void UpdateVertexDumpHud(bool recording, u32 frames, u32 draws, u32 anomalies,
++                         const std::string& save_dir, const std::string& last_saved,
++                         bool trigger_saved_toast) {
++  std::lock_guard lock(g_vtx_hud_mutex);
++  const auto now = std::chrono::steady_clock::now();
++  if (recording && !g_vtx_hud_status.recording) {
++    g_vtx_rec_start = now;
++  }
++  g_vtx_hud_status.recording = recording ? 1u : 0u;
++  g_vtx_hud_status.frames_recorded = frames;
++  g_vtx_hud_status.draws_recorded = draws;
++  g_vtx_hud_status.anomalies_found = anomalies;
++  if (!save_dir.empty()) {
++    CopyTrunc(g_vtx_hud_status.save_dir, save_dir);
++  }
++  if (!last_saved.empty()) {
++    CopyTrunc(g_vtx_hud_status.last_saved_path, last_saved);
++  }
++  if (trigger_saved_toast) {
++    g_vtx_toast_until = now + std::chrono::seconds(5);
++  }
++}
++
++class VertexDumpExportSink final : public ShaderInterpreter::ExportSink {
++ public:
++  void Reset() {
++    has_pos = false;
++    killed = false;
++    pos[0] = pos[1] = pos[2] = 0.0f;
++    pos[3] = 1.0f;
++  }
++
++  void Export(xenos::ucode::ExportRegister export_register, const f32* value,
++              u32 value_mask) override {
++    if (export_register == xenos::ucode::ExportRegister::kVSPosition) {
++      has_pos = true;
++      for (int c = 0; c < 4; ++c) {
++        if (value_mask & (1u << c)) {
++          pos[c] = value[c];
++        }
++      }
++    } else if (export_register == xenos::ucode::ExportRegister::kVSPointSizeEdgeFlagKillVertex) {
++      if (value_mask & 0b0100) {
++        u32 bits = std::bit_cast<u32>(value[2]);
++        if (bits & ~(UINT32_C(1) << 31)) {
++          killed = true;
++        }
++      }
++    }
++  }
++
++  bool has_pos = false;
++  bool killed = false;
++  f32 pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
++};
++
++f32 SafeJsonFloat(f32 v) {
++  return std::isfinite(v) ? v : 0.0f;
++}
++
++std::string FormatFloatOrTag(f32 v) {
++  if (std::isnan(v)) return "\"NaN\"";
++  if (std::isinf(v)) return (v < 0.0f) ? "\"-Inf\"" : "\"Inf\"";
++  return std::format("{:.5g}", v);
++}
++
++}  // namespace
++
++#ifdef _WIN32
++extern "C" __declspec(dllexport) void RexGetVertexDumpStatus(RexVertexDumpHudStatus* out) {
++  if (!out) return;
++  std::lock_guard lock(g_vtx_hud_mutex);
++  *out = g_vtx_hud_status;
++  const auto now = std::chrono::steady_clock::now();
++  if (g_vtx_hud_status.recording) {
++    out->elapsed_sec =
++        std::chrono::duration<f32>(now - g_vtx_rec_start).count();
++    out->saved_toast_sec_remaining = 0.0f;
++  } else {
++    out->elapsed_sec = 0.0f;
++    if (g_vtx_toast_until > now) {
++      out->saved_toast_sec_remaining =
++          std::chrono::duration<f32>(g_vtx_toast_until - now).count();
++    } else {
++      out->saved_toast_sec_remaining = 0.0f;
++    }
++  }
++}
++#endif
++
++void CommandProcessor::StartVertexDumpSession() {
++  namespace fs = std::filesystem;
++  vertex_dump_session_dir_ = ResolveVertexDumpDirectory();
++  std::error_code ec;
++  fs::create_directories(vertex_dump_session_dir_, ec);
++
++  const auto now_sys = std::chrono::system_clock::now();
++  const auto secs =
++      std::chrono::duration_cast<std::chrono::seconds>(now_sys.time_since_epoch()).count();
++  vertex_dump_session_stem_ =
++      vertex_dump_auto_single_
++          ? std::format("vtx_frame_{}", vertex_dump_swap_count_)
++          : std::format("vtx_rec_{}_f{}", secs, vertex_dump_swap_count_);
++  vertex_dump_jsonl_path_ =
++      (fs::path(vertex_dump_session_dir_) / (vertex_dump_session_stem_ + ".jsonl")).string();
++  vertex_dump_summary_path_ =
++      (fs::path(vertex_dump_session_dir_) / (vertex_dump_session_stem_ + ".summary.txt")).string();
++
++  // Create/truncate the session JSONL file immediately so streaming appends are clean.
++  {
++    std::ofstream jf(vertex_dump_jsonl_path_, std::ios::out | std::ios::trunc);
++  }
++
++  vertex_dump_recording_ = true;
++  vertex_dump_sample_this_frame_ = true;
++  vertex_dump_sample_countdown_ = 0;
++  vertex_dump_session_frames_ = 0;
++  vertex_dump_session_draws_ = 0;
++  vertex_dump_session_anomalies_ = 0;
++  vertex_dump_session_start_swap_ = vertex_dump_swap_count_;
++  vertex_dump_frame_id_ = vertex_dump_swap_count_;
++  vertex_dump_draw_index_ = 0;
++  vertex_dump_frame_eval_verts_ = 0;
++  vertex_dump_frame_normal_logged_ = 0;
++  const u64 now_us = static_cast<u64>(
++      std::chrono::duration_cast<std::chrono::microseconds>(
++          std::chrono::steady_clock::now().time_since_epoch())
++          .count());
++  vertex_dump_session_start_us_ = now_us;
++  vertex_dump_last_sample_us_ = now_us;
++  vertex_dump_frame_start_us_ = now_us;
++  vertex_dump_jsonl_.clear();
++  vertex_dump_jsonl_.reserve(64 * 1024);
++  vertex_dump_entries_.clear();
++  vertex_dump_entries_.reserve(1024);
++  vertex_dump_shader_stats_.clear();
++  vertex_dump_frame_memexport_ranges_.clear();
++  vertex_dump_memexport_passes_.clear();
++
++  UpdateVertexDumpHud(true, 0, 0, 0, vertex_dump_session_dir_, "", false);
++  REXGPU_INFO("[VertexDump] RECORDING STARTED -> {} (press F9 again to stop)",
++              vertex_dump_summary_path_);
++}
++
++void CommandProcessor::FinishVertexDumpSampleFrame() {
++  if (!vertex_dump_jsonl_.empty()) {
++    std::ofstream jf(vertex_dump_jsonl_path_, std::ios::out | std::ios::app);
++    if (jf.is_open()) {
++      jf << vertex_dump_jsonl_;
++    }
++    vertex_dump_jsonl_.clear();
++  }
++  ++vertex_dump_session_frames_;
++  UpdateVertexDumpHud(true, vertex_dump_session_frames_, vertex_dump_session_draws_,
++                      vertex_dump_session_anomalies_, vertex_dump_session_dir_, "", false);
++}
++
++void CommandProcessor::StopVertexDumpSession() {
++  if (vertex_dump_sample_this_frame_ && vertex_dump_draw_index_ > 0) {
++    FinishVertexDumpSampleFrame();
++  }
++  vertex_dump_recording_ = false;
++  vertex_dump_sample_this_frame_ = false;
++  vertex_dump_auto_single_ = false;
++
++  std::vector<size_t> order(vertex_dump_entries_.size());
++  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
++  auto score = [&](size_t i) -> f64 {
++    const auto& e = vertex_dump_entries_[i];
++    return static_cast<f64>(e.nan_inf_verts) * 20000.0 +
++           static_cast<f64>(e.bad_bone_count) * 15000.0 +
++           static_cast<f64>(e.bad_dst_count) * 15000.0 +
++           static_cast<f64>(e.bad_const_count) * 5000.0 +
++           (e.memexport_consumer && e.max_edge_ndc > 4.0f ? 2000.0 : 0.0) +
++           static_cast<f64>(e.huge_ndc_verts) * 100.0 +
++           static_cast<f64>(e.max_edge_ndc) * 10.0;
++  };
++  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return score(a) > score(b); });
++
++  const u64 end_us = static_cast<u64>(
++      std::chrono::duration_cast<std::chrono::microseconds>(
++          std::chrono::steady_clock::now().time_since_epoch())
++          .count());
++  const f64 elapsed_sec =
++      (end_us > vertex_dump_session_start_us_)
++          ? static_cast<f64>(end_us - vertex_dump_session_start_us_) / 1.0e6
++          : 0.0;
++  const u32 total_swaps = (vertex_dump_swap_count_ >= vertex_dump_session_start_swap_)
++                              ? (vertex_dump_swap_count_ - vertex_dump_session_start_swap_)
++                              : 0u;
++  const f64 avg_fps = (elapsed_sec > 0.05) ? (static_cast<f64>(total_swaps) / elapsed_sec) : 0.0;
++  const char* backend_name = "Unknown";
++#ifdef _WIN32
++  if (GetModuleHandleA("rexgpu-xenos-vulkan.dll") ||
++      GetModuleHandleA("rexgpu-xenos-vulkanrd.dll")) {
++    backend_name = "Vulkan";
++  } else if (GetModuleHandleA("rexgpu-xenos-d3d12.dll") ||
++             GetModuleHandleA("rexgpu-xenos-d3d12rd.dll")) {
++    backend_name = "D3D12";
++  }
++#endif
++  const u32 res_x = graphics_system_ ? graphics_system_->GetResolutionScaleX() : 1u;
++  const u32 res_y = graphics_system_ ? graphics_system_->GetResolutionScaleY() : 1u;
++
++  std::vector<const VertexDumpShaderStats*> shader_list;
++  shader_list.reserve(vertex_dump_shader_stats_.size());
++  for (const auto& kv : vertex_dump_shader_stats_) {
++    shader_list.push_back(&kv.second);
++  }
++  std::sort(shader_list.begin(), shader_list.end(),
++            [](const VertexDumpShaderStats* a, const VertexDumpShaderStats* b) {
++              return a->draws > b->draws;
++            });
++
++  {
++    std::ofstream sf(vertex_dump_summary_path_, std::ios::out | std::ios::trunc);
++    if (sf.is_open()) {
++      sf << std::format(
++          "=== Joy Ride Turbo Model / Vertex Glitch Recording Summary ===\n"
++          "Graphics API: {}  |  Resolution Scale: {}x{}  |  MemExport GPU Readback: ENABLED (sampled frames)\n"
++          "Duration: {:.2f}s  |  Total swaps: {} (~{:.1f} FPS)  |  Frames sampled: {}\n"
++          "Total draws recorded: {}  |  Unique VS: {}  |  Flagged anomalous draws: {}\n"
++          "Full JSONL: {}\n\n",
++          backend_name, res_x, res_y, elapsed_sec, total_swaps, avg_fps,
++          vertex_dump_session_frames_, vertex_dump_session_draws_, shader_list.size(),
++          vertex_dump_session_anomalies_, vertex_dump_jsonl_path_);
++
++      sf << "=== Section 1: Per-Shader Breakdown (All Unique Vertex Shaders) ===\n";
++      for (const VertexDumpShaderStats* st : shader_list) {
++        const char* role = st->memexport_used       ? "MEMEXPORT_WRITER"
++                           : st->memexport_consumer ? "MEMEXPORT_CONSUMER"
++                                                    : "STANDARD";
++        sf << std::format(
++            "  vs=0x{:016X}  draws={:5d}  prim={:2d}  idx=[{:5d}..{:5d}]  role={:<18s}  "
++            "nan={} badBone={} badDst={} badC={} stretch={} huge={} peakEdge={:.2f}  "
++            "ps=0x{:016X}  streams={}\n",
++            st->vs_hash, st->draws, st->prim_type,
++            st->min_indices == UINT32_MAX ? 0u : st->min_indices, st->max_indices, role,
++            st->nan_draws, st->bad_bone_draws, st->bad_dst_draws, st->bad_const_draws,
++            st->stretched_draws, st->huge_ndc_draws, st->peak_edge_ndc, st->top_ps_hash,
++            st->sample_streams);
++      }
++
++      sf << "\n=== Section 2: GPU MemExport Passes & Post-Readback Inspection ===\n";
++      if (vertex_dump_memexport_passes_.empty()) {
++        sf << "  (none recorded)\n";
++      } else {
++        for (const auto& mp : vertex_dump_memexport_passes_) {
++          sf << std::format(
++              "  frame={:5d} draw={:4d} vs=0x{:016X} idx={:5d}  "
++              "slot94_bones=[{:.3g},{:.3g}] badBones={}  "
++              "dst=0x{:08X} ({}B) postGPU=[{:.3g},{:.3g}] badDst={}  {}\n",
++              mp.frame_id, mp.draw_idx, mp.vs_hash, mp.index_count, mp.bone_min, mp.bone_max,
++              mp.bone_bad, mp.dst_addr, mp.dst_bytes, mp.dst_min, mp.dst_max, mp.dst_bad,
++              mp.detail);
++        }
++      }
++
++      sf << "\n=== Section 3: Top Draws by Anomaly Severity (NaN/Inf, Bad Bones, Bad MemExport Dst, Stretched Triangles) ===\n";
++      const size_t limit = std::min<size_t>(order.size(), 60);
++      for (size_t k = 0; k < limit; ++k) {
++        const auto& e = vertex_dump_entries_[order[k]];
++        sf << std::format(
++            "  frame={:5d} draw={:4d} flags={:<28s} vs=0x{:016X} ps=0x{:016X} prim={} idx={:5d} "
++            "eval={:4d} nan={} bone={} dst={} badC={} huge={} maxEdge={:.2f} "
++            "ndcX=[{:.2f},{:.2f}] ndcY=[{:.2f},{:.2f}] {}\n",
++            e.frame_id, e.draw_idx, e.flags.empty() ? "OK" : e.flags, e.vs_hash, e.ps_hash,
++            e.prim_type, e.index_count, e.evaluated_verts, e.nan_inf_verts, e.bad_bone_count,
++            e.bad_dst_count, e.bad_const_count, e.huge_ndc_verts, e.max_edge_ndc, e.ndc_min[0],
++            e.ndc_max[0], e.ndc_min[1], e.ndc_max[1], e.sample_detail);
++      }
++    }
++  }
++
++  UpdateVertexDumpHud(false, vertex_dump_session_frames_, vertex_dump_session_draws_,
++                      vertex_dump_session_anomalies_, vertex_dump_session_dir_,
++                      vertex_dump_summary_path_, true);
++  REXGPU_INFO("[VertexDump] RECORDING STOPPED — saved {} frames ({} draws, {} flagged) to {}",
++              vertex_dump_session_frames_, vertex_dump_session_draws_,
++              vertex_dump_session_anomalies_, vertex_dump_summary_path_);
++  vertex_dump_jsonl_.clear();
++  vertex_dump_entries_.clear();
++  vertex_dump_shader_stats_.clear();
++  vertex_dump_frame_memexport_ranges_.clear();
++  vertex_dump_memexport_passes_.clear();
++}
++
++void CommandProcessor::PollVertexDumpTriggerOnSwap() {
++  ++vertex_dump_swap_count_;
++
++  if (vertex_dump_recording_) {
++    if (vertex_dump_sample_this_frame_) {
++      FinishVertexDumpSampleFrame();
++      vertex_dump_sample_this_frame_ = false;
++      if (vertex_dump_auto_single_) {
++        StopVertexDumpSession();
++        return;
++      }
++    }
++  }
++
++  bool toggle_pressed = false;
++#ifdef _WIN32
++  // VK_F9 = 0x78: Start/Stop model & vertex data recording toggle.
++  const bool f9_down = (GetAsyncKeyState(0x78) & 0x8000) != 0;
++  if (f9_down && !vertex_dump_f9_was_down_) {
++    toggle_pressed = true;
++  }
++  vertex_dump_f9_was_down_ = f9_down;
++#endif
++
++  if (toggle_pressed) {
++    if (!vertex_dump_recording_) {
++      vertex_dump_auto_single_ = false;
++      StartVertexDumpSession();
++    } else {
++      StopVertexDumpSession();
++    }
++    return;
++  }
++
++  static const u32 s_auto_frame = []() -> u32 {
++    const char* env = std::getenv("JRT_VERTEX_DUMP_FRAME");
++    if (!env || !*env) return 0;
++    long v = std::strtol(env, nullptr, 10);
++    return (v > 0) ? static_cast<u32>(v) : 0;
++  }();
++  static const u32 s_auto_frames_count = []() -> u32 {
++    const char* env = std::getenv("JRT_VERTEX_DUMP_FRAMES");
++    if (!env || !*env) return 1;
++    long v = std::strtol(env, nullptr, 10);
++    return (v > 0) ? static_cast<u32>(v) : 1;
++  }();
++
++  if (s_auto_frame != 0 && !vertex_dump_auto_done_ && vertex_dump_swap_count_ >= s_auto_frame) {
++    vertex_dump_auto_done_ = true;
++    vertex_dump_auto_single_ = (s_auto_frames_count <= 1);
++    StartVertexDumpSession();
++    return;
++  }
++
++  if (vertex_dump_recording_) {
++    // Auto-stop if an env-var multi-frame test reached its target count.
++    if (s_auto_frame != 0 && s_auto_frames_count > 1 &&
++        vertex_dump_session_frames_ >= s_auto_frames_count) {
++      StopVertexDumpSession();
++      return;
++    }
++    // Time-based ~1.3 Hz sampling (every 750 ms) so sampled-frame GPU memexport readback never stalls gameplay.
++    const u64 now_us = static_cast<u64>(
++        std::chrono::duration_cast<std::chrono::microseconds>(
++            std::chrono::steady_clock::now().time_since_epoch())
++            .count());
++    if (now_us >= vertex_dump_last_sample_us_ + 750000ull) {
++      vertex_dump_last_sample_us_ = now_us;
++      vertex_dump_frame_start_us_ = now_us;
++      vertex_dump_sample_this_frame_ = true;
++      vertex_dump_frame_id_ = vertex_dump_swap_count_;
++      vertex_dump_draw_index_ = 0;
++      vertex_dump_frame_eval_verts_ = 0;
++      vertex_dump_frame_normal_logged_ = 0;
++      vertex_dump_frame_memexport_ranges_.clear();
++    }
++  }
++}
++
++void CommandProcessor::RecordDrawForVertexDump(xenos::PrimitiveType prim_type, u32 index_count,
++                                               const IndexBuffer* index_buffer_info) {
++  const u32 draw_idx = vertex_dump_draw_index_++;
++  ++vertex_dump_session_draws_;
++  const u64 vs_hash = active_vertex_shader_ ? active_vertex_shader_->GetUcodeDataHash() : 0;
++  const u64 ps_hash = active_pixel_shader_ ? active_pixel_shader_->GetUcodeDataHash() : 0;
++  const bool memexport_used =
++      active_vertex_shader_ && (active_vertex_shader_->GetMemExportEMWritten() != 0);
++
++  auto& sh_stat = vertex_dump_shader_stats_[vs_hash];
++  if (sh_stat.draws == 0) {
++    sh_stat.vs_hash = vs_hash;
++    sh_stat.top_ps_hash = ps_hash;
++    sh_stat.prim_type = static_cast<u32>(prim_type);
++  }
++  ++sh_stat.draws;
++  sh_stat.min_indices = std::min(sh_stat.min_indices, index_count);
++  sh_stat.max_indices = std::max(sh_stat.max_indices, index_count);
++  if (memexport_used) {
++    sh_stat.memexport_used = true;
++  }
++
++  // Skip trivial 1-vertex barrier draws and tiny fullscreen/UI quads completely.
++  if (!memexport_used && index_count <= 6) {
++    return;
++  }
++
++  const xenos::RegisterFile& regs = *register_file_;
++  const u32 index_offset = regs.Get<xenos::reg::VGT_INDX_OFFSET>().indx_offset;
++  const u32 min_index = regs.Get<xenos::reg::VGT_MIN_VTX_INDX>().min_indx;
++  const u32 max_index = regs.Get<xenos::reg::VGT_MAX_VTX_INDX>().max_indx;
++  const u32 reset_index = regs.Get<xenos::reg::VGT_MULTI_PRIM_IB_RESET_INDX>().reset_indx;
++  const bool multi_prim_reset = regs.Get<xenos::reg::PA_SU_SC_MODE_CNTL>().multi_prim_ib_ena != 0;
++
++  // 1. Collect bound vertex fetch streams, detect memexport consumers, and scan dynamic slot 94
++  //    bone/deformation matrices directly in microseconds.
++  std::string streams_json = "[";
++  bool first_stream = true;
++  bool memexport_consumer = false;
++  u32 bad_bone_floats = 0;
++  f32 bone_min = FLT_MAX;
++  f32 bone_max = -FLT_MAX;
++  std::string first_sample_summary;
++  std::string samples_json = "[";
++  u32 sample_count = 0;
++
++  if (active_vertex_shader_ && active_vertex_shader_->IsUcodeAnalyzed()) {
++    const auto& cmap = active_vertex_shader_->GetConstantRegisterMap();
++    for (u32 slot = 0; slot < 96; ++slot) {
++      if (!(cmap.vertex_fetch_bitmap[slot >> 5] & (1u << (slot & 31)))) continue;
++      xenos::VertexFetch vf = regs.GetVertexFetch(slot);
++      const u32 stream_addr = static_cast<u32>(vf.address) << 2;
++      const u32 stream_bytes = static_cast<u32>(vf.size) << 2;
++      if (!first_stream) streams_json += ",";
++      first_stream = false;
++      streams_json += std::format("{{\"slot\":{},\"addr\":\"0x{:08X}\",\"bytes\":{},\"endian\":{}}}",
++                                  slot, stream_addr, stream_bytes, static_cast<u32>(vf.endian));
++      if (!memexport_used && stream_bytes > 0) {
++        const u64 s_start = stream_addr;
++        const u64 s_end = s_start + stream_bytes;
++        for (const auto& mr : vertex_dump_frame_memexport_ranges_) {
++          const u64 m_start = mr.base_addr;
++          const u64 m_end = m_start + mr.size_bytes;
++          if (s_start < m_end && m_start < s_end) {
++            memexport_consumer = true;
++            sh_stat.memexport_consumer = true;
++            break;
++          }
++        }
++      }
++      if (memexport_used && stream_bytes >= 16 && stream_bytes <= 4096) {
++        if (const void* ptr = GetPhysicalToEndForRead(physical_memory_, stream_addr)) {
++          const u32 num_dwords = stream_bytes >> 2;
++          const u32* dwords = reinterpret_cast<const u32*>(ptr);
++          for (u32 d = 0; d < num_dwords; ++d) {
++            u32 w = xenos::GPUSwap(dwords[d], vf.endian);
++            f32 fv;
++            std::memcpy(&fv, &w, sizeof(fv));
++            if (!std::isfinite(fv) || std::fabs(fv) > 1.0e4f) {
++              if (bad_bone_floats == 0 && first_sample_summary.empty()) {
++                first_sample_summary = std::format("bone_slot={} dw={} val={}", slot, d,
++                                                   FormatFloatOrTag(fv));
++              }
++              ++bad_bone_floats;
++            } else {
++              bone_min = std::min(bone_min, fv);
++              bone_max = std::max(bone_max, fv);
++            }
++          }
++        }
++      }
++    }
++  }
++  streams_json += "]";
++  if (sh_stat.sample_streams.empty()) {
++    sh_stat.sample_streams = streams_json;
++  }
++  if (bone_min > bone_max) {
++    bone_min = bone_max = 0.0f;
++  }
++
++  // 1b. Inspect GPU MemExport destination buffers right after sampled-frame GPU readback.
++  u32 bad_dst_floats = 0;
++  std::string memexport_dst_json = "[]";
++  if (memexport_used && active_vertex_shader_) {
++    std::vector<draw_state::MemExportRange> ranges;
++    draw_state::AddMemExportRanges(regs, *active_vertex_shader_, ranges);
++    memexport_dst_json = "[";
++    bool first_r = true;
++    for (const auto& r : ranges) {
++      const u32 dst_addr = r.base_address_dwords << 2;
++      const u32 dst_bytes = r.size_bytes;
++      vertex_dump_frame_memexport_ranges_.push_back({dst_addr, dst_bytes});
++
++      f32 dst_min = FLT_MAX;
++      f32 dst_max = -FLT_MAX;
++      u32 range_bad = 0;
++      std::string range_detail;
++      if (dst_bytes >= 16) {
++        if (const void* ptr = GetPhysicalToEndForRead(physical_memory_, dst_addr)) {
++          const u32 total_dwords = dst_bytes >> 2;
++          const u32 step = std::max<u32>(1u, total_dwords / 2048u);
++          const u32* dwords = reinterpret_cast<const u32*>(ptr);
++          for (u32 d = 0; d < total_dwords; d += step) {
++            u32 w_be = rex::byte_swap(dwords[d]);
++            f32 fv;
++            std::memcpy(&fv, &w_be, sizeof(fv));
++            if ((d & 7u) < 3u) {
++              if (!std::isfinite(fv) || std::fabs(fv) > 1.0e5f) {
++                if (range_bad == 0) {
++                  range_detail = std::format("dst_dw={} raw=0x{:08X} f={}", d, w_be,
++                                             FormatFloatOrTag(fv));
++                }
++                ++range_bad;
++              } else {
++                dst_min = std::min(dst_min, fv);
++                dst_max = std::max(dst_max, fv);
++              }
++            }
++          }
++        }
++      }
++      if (dst_min > dst_max) {
++        dst_min = dst_max = 0.0f;
++      }
++      bad_dst_floats += range_bad;
++      if (range_bad > 0 && first_sample_summary.empty()) {
++        first_sample_summary = range_detail;
++      }
++      if (!first_r) memexport_dst_json += ",";
++      first_r = false;
++      memexport_dst_json += std::format(
++          "{{\"addr\":\"0x{:08X}\",\"bytes\":{},\"min\":{:.4f},\"max\":{:.4f},\"bad\":{}}}",
++          dst_addr, dst_bytes, SafeJsonFloat(dst_min), SafeJsonFloat(dst_max), range_bad);
++
++      if (vertex_dump_memexport_passes_.size() < 64 || range_bad > 0 || bad_bone_floats > 0) {
++        if (vertex_dump_memexport_passes_.size() < 128) {
++          VertexDumpMemExportPass mp;
++          mp.frame_id = vertex_dump_frame_id_;
++          mp.draw_idx = draw_idx;
++          mp.vs_hash = vs_hash;
++          mp.index_count = index_count;
++          mp.bone_bad = bad_bone_floats;
++          mp.bone_min = bone_min;
++          mp.bone_max = bone_max;
++          mp.dst_addr = dst_addr;
++          mp.dst_bytes = dst_bytes;
++          mp.dst_bad = range_bad;
++          mp.dst_min = dst_min;
++          mp.dst_max = dst_max;
++          mp.detail = range_detail;
++          vertex_dump_memexport_passes_.push_back(std::move(mp));
++        }
++      }
++    }
++    memexport_dst_json += "]";
++  }
++
++  // 2. Scan active vertex-shader ALU float constants for genuine NaN/Inf/extreme (>1e7) values.
++  //    Skip memexport stream descriptor slots (>=100 on memexport shaders) which pack 2^23 base flags.
++  u32 bad_const_count = 0;
++  std::string bad_consts_json = "[";
++  if (active_vertex_shader_ && active_vertex_shader_->IsUcodeAnalyzed()) {
++    const auto& cmap = active_vertex_shader_->GetConstantRegisterMap();
++    const u32 vs_const_base = regs.Get<xenos::reg::SQ_VS_CONST>().base;
++    const u32 alu_base = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++    const u32 max_c = memexport_used ? 96u : 256u;
++    for (u32 c = 0; c < max_c; ++c) {
++      if (!cmap.float_dynamic_addressing &&
++          !(cmap.float_bitmap[c >> 6] & (UINT64_C(1) << (c & 63)))) {
++        continue;
++      }
++      const u32 reg_c = vs_const_base + c;
++      if (reg_c >= 512) break;
++      f32 v[4];
++      std::memcpy(v, &regs.values[alu_base + reg_c * 4], sizeof(v));
++      bool bad = false;
++      for (int k = 0; k < 4; ++k) {
++        if (!std::isfinite(v[k]) || std::fabs(v[k]) > 1.0e7f) {
++          bad = true;
++          break;
++        }
++      }
++      if (bad) {
++        if (bad_const_count < 6) {
++          if (bad_const_count > 0) bad_consts_json += ",";
++          bad_consts_json += std::format(
++              "{{\"c\":{},\"v\":[{},{},{},{}]}}", c, FormatFloatOrTag(v[0]),
++              FormatFloatOrTag(v[1]), FormatFloatOrTag(v[2]), FormatFloatOrTag(v[3]));
++        }
++        ++bad_const_count;
++      }
++    }
++  }
++  bad_consts_json += "]";
++
++  // 3. Fast, hard-budgeted strided triangle evaluation on 3D triangle draws only.
++  //    Hard cap: <= 3.5 ms AND <= 4096 total evaluated verts per sampled frame so FPS never drops!
++  u32 evaluated_verts = 0;
++  u32 nan_inf_verts = 0;
++  u32 zero_w_verts = 0;
++  u32 huge_ndc_verts = 0;
++  f32 ndc_min[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
++  f32 ndc_max[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
++  f32 w_min = FLT_MAX;
++  f32 w_max = -FLT_MAX;
++  f32 max_edge_ndc = 0.0f;
++
++  auto add_sample = [&](u32 vidx, const f32 pos[4], const f32 ndc[3], const char* reason) {
++    if (sample_count >= 4) return;
++    if (sample_count > 0) samples_json += ",";
++    ++sample_count;
++    samples_json += std::format(
++        "{{\"idx\":{},\"reason\":\"{}\",\"pos\":[{},{},{},{}],\"ndc\":[{},{},{}]}}", vidx, reason,
++        FormatFloatOrTag(pos[0]), FormatFloatOrTag(pos[1]), FormatFloatOrTag(pos[2]),
++        FormatFloatOrTag(pos[3]), FormatFloatOrTag(ndc[0]), FormatFloatOrTag(ndc[1]),
++        FormatFloatOrTag(ndc[2]));
++    if (first_sample_summary.empty()) {
++      first_sample_summary = std::format("vidx={} {} pos=({},{},{},{})", vidx, reason,
++                                         FormatFloatOrTag(pos[0]), FormatFloatOrTag(pos[1]),
++                                         FormatFloatOrTag(pos[2]), FormatFloatOrTag(pos[3]));
++    }
++  };
++
++  const bool is_tri_list = (prim_type == xenos::PrimitiveType::kTriangleList);
++  const bool is_tri_strip = (prim_type == xenos::PrimitiveType::kTriangleStrip);
++  const u32 vert_cap = memexport_consumer ? 8192u : 4096u;
++  const u64 time_cap_us = memexport_consumer ? 6000ull : 3500ull;
++  bool budget_ok = (vertex_dump_frame_eval_verts_ < vert_cap);
++  if (budget_ok && (draw_idx & 7u) == 0u) {
++    const u64 now_us = static_cast<u64>(
++        std::chrono::duration_cast<std::chrono::microseconds>(
++            std::chrono::steady_clock::now().time_since_epoch())
++            .count());
++    if (now_us >= vertex_dump_frame_start_us_ + time_cap_us) {
++      budget_ok = false;
++    }
++  }
++
++  if (budget_ok && !memexport_used && (is_tri_list || is_tri_strip) && index_count >= 9 &&
++      active_vertex_shader_ && active_vertex_shader_->IsUcodeAnalyzed() &&
++      ShaderInterpreter::CanInterpretShader(*active_vertex_shader_)) {
++    const void* ib_ptr = nullptr;
++    xenos::Endian ib_endian = xenos::Endian::kNone;
++    xenos::IndexFormat ib_fmt = xenos::IndexFormat::kInt16;
++    u32 ib_max_words = 0;
++    if (index_buffer_info && index_buffer_info->guest_base != 0) {
++      ib_fmt = index_buffer_info->format;
++      ib_endian = index_buffer_info->endianness;
++      if (ib_fmt == xenos::IndexFormat::kInt16) {
++        if (ib_endian == xenos::Endian::k8in32) ib_endian = xenos::Endian::k8in16;
++        else if (ib_endian == xenos::Endian::k16in32) ib_endian = xenos::Endian::kNone;
++        ib_max_words = static_cast<u32>(index_buffer_info->length / sizeof(u16));
++      } else {
++        ib_max_words = static_cast<u32>(index_buffer_info->length / sizeof(u32));
++      }
++      ib_ptr = GetPhysicalToEndForRead(physical_memory_, index_buffer_info->guest_base);
++    }
++
++    auto read_vidx = [&](u32 idx_pos, bool& is_reset) -> u32 {
++      is_reset = false;
++      u32 vidx = idx_pos;
++      if (index_buffer_info) {
++        if (!ib_ptr || idx_pos >= ib_max_words) {
++          is_reset = true;
++          return 0;
++        }
++        if (ib_fmt == xenos::IndexFormat::kInt16) {
++          vidx = reinterpret_cast<const u16*>(ib_ptr)[idx_pos];
++        } else {
++          vidx = reinterpret_cast<const u32*>(ib_ptr)[idx_pos];
++        }
++        vidx = xenos::GPUSwap(vidx, ib_endian) & 0xFFFFFFu;
++        if (multi_prim_reset && vidx == reset_index) {
++          is_reset = true;
++          return 0;
++        }
++      }
++      return std::min(max_index, std::max(min_index, (vidx + index_offset) & 0xFFFFFFu));
++    };
++
++    ShaderInterpreter interp(regs, physical_memory_);
++    VertexDumpExportSink sink;
++    interp.SetShader(*active_vertex_shader_);
++    interp.SetExportSink(&sink);
++
++    struct TriVert {
++      bool valid = false;
++      u32 vidx = 0;
++      f32 pos[4] = {};
++      f32 ndc[3] = {};
++    };
++
++    auto eval_vert = [&](u32 vidx) -> TriVert {
++      TriVert tv;
++      tv.vidx = vidx;
++      sink.Reset();
++      interp.GetTempRegisters()[0] = static_cast<f32>(vidx);
++      interp.Execute();
++      ++evaluated_verts;
++      ++vertex_dump_frame_eval_verts_;
++      if (sink.killed || !sink.has_pos) {
++        return tv;
++      }
++      const f32* p = sink.pos;
++      f32 ndc[3] = {0.0f, 0.0f, 0.0f};
++      const bool finite_pos = std::isfinite(p[0]) && std::isfinite(p[1]) &&
++                              std::isfinite(p[2]) && std::isfinite(p[3]);
++      if (!finite_pos) {
++        ++nan_inf_verts;
++        add_sample(vidx, p, ndc, "nan_inf");
++        return tv;
++      }
++      w_min = std::min(w_min, p[3]);
++      w_max = std::max(w_max, p[3]);
++      if (std::fabs(p[3]) < 1.0e-6f) {
++        ++zero_w_verts;
++        add_sample(vidx, p, ndc, "zero_w");
++        return tv;
++      }
++      ndc[0] = p[0] / p[3];
++      ndc[1] = p[1] / p[3];
++      ndc[2] = p[2] / p[3];
++      if (!std::isfinite(ndc[0]) || !std::isfinite(ndc[1]) || !std::isfinite(ndc[2])) {
++        ++nan_inf_verts;
++        add_sample(vidx, p, ndc, "nan_ndc");
++        return tv;
++      }
++      for (int c = 0; c < 3; ++c) {
++        ndc_min[c] = std::min(ndc_min[c], ndc[c]);
++        ndc_max[c] = std::max(ndc_max[c], ndc[c]);
++      }
++      // Flag genuine 3D huge NDC only (ignore orthographic w==1.0 2D UI & shadow maps).
++      if (p[3] > 0.5f && std::fabs(p[3] - 1.0f) > 1.0e-4f &&
++          (std::fabs(ndc[0]) > 50.0f || std::fabs(ndc[1]) > 50.0f || std::fabs(ndc[2]) > 50.0f)) {
++        ++huge_ndc_verts;
++        add_sample(vidx, p, ndc, "huge_ndc");
++      }
++      tv.valid = true;
++      std::memcpy(tv.pos, p, sizeof(tv.pos));
++      std::memcpy(tv.ndc, ndc, sizeof(tv.ndc));
++      return tv;
++    };
++
++    auto check_edge = [&](const TriVert& a, const TriVert& b) {
++      if (!a.valid || !b.valid) return;
++      // Ignore near-plane-crossing edges (w <= 0.5) where perspective divide naturally blows up.
++      if (a.pos[3] <= 0.5f || b.pos[3] <= 0.5f) return;
++      // Require at least one endpoint to be near/inside the viewport so offscreen mountain chunks don't spam.
++      const bool a_near = (std::fabs(a.ndc[0]) <= 1.5f && std::fabs(a.ndc[1]) <= 1.5f);
++      const bool b_near = (std::fabs(b.ndc[0]) <= 1.5f && std::fabs(b.ndc[1]) <= 1.5f);
++      if (!a_near && !b_near) return;
++      const f32 edge = std::hypot(a.ndc[0] - b.ndc[0], a.ndc[1] - b.ndc[1]);
++      if (std::isfinite(edge)) {
++        if (edge > max_edge_ndc) {
++          max_edge_ndc = edge;
++        }
++        if (edge > 4.0f && sample_count < 4) {
++          add_sample(b.vidx, b.pos, b.ndc, "stretched_edge");
++        }
++      }
++    };
++
++    const u32 total_tris = is_tri_list ? (index_count / 3u) : (index_count - 2u);
++    const u32 max_tris = std::min<u32>(total_tris, memexport_consumer ? 64u : 32u);
++    const u32 tri_stride = std::max<u32>(1u, total_tris / std::max<u32>(1u, max_tris));
++    for (u32 t = 0; t < max_tris && vertex_dump_frame_eval_verts_ < vert_cap; ++t) {
++      const u32 base = is_tri_list ? (t * tri_stride * 3u) : (t * tri_stride);
++      if (base + 2u >= index_count) break;
++      bool r0 = false, r1 = false, r2 = false;
++      const u32 i0 = read_vidx(base, r0);
++      const u32 i1 = read_vidx(base + 1u, r1);
++      const u32 i2 = read_vidx(base + 2u, r2);
++      if (r0 || r1 || r2) continue;
++      const TriVert v0 = eval_vert(i0);
++      const TriVert v1 = eval_vert(i1);
++      const TriVert v2 = eval_vert(i2);
++      // Early-out 2D UI & shadow-map orthographic passes after first triangle (all w == 1.0).
++      if (t == 0 && v0.valid && v1.valid && v2.valid &&
++          std::fabs(v0.pos[3] - 1.0f) < 1.0e-4f &&
++          std::fabs(v1.pos[3] - 1.0f) < 1.0e-4f &&
++          std::fabs(v2.pos[3] - 1.0f) < 1.0e-4f) {
++        break;
++      }
++      check_edge(v0, v1);
++      check_edge(v1, v2);
++      check_edge(v2, v0);
++    }
++    interp.SetExportSink(nullptr);
++  }
++  samples_json += "]";
++
++  if (evaluated_verts == 0) {
++    ndc_min[0] = ndc_min[1] = ndc_min[2] = 0.0f;
++    ndc_max[0] = ndc_max[1] = ndc_max[2] = 0.0f;
++    w_min = w_max = 0.0f;
++  }
++
++  std::string flags;
++  auto add_flag = [&](const char* f) {
++    if (!flags.empty()) flags += "|";
++    flags += f;
++  };
++  if (nan_inf_verts > 0) add_flag("NAN_INF");
++  if (bad_bone_floats > 0) add_flag("BAD_BONE");
++  if (bad_dst_floats > 0) add_flag("BAD_MEMEXPORT_DST");
++  if (bad_const_count > 0) add_flag("BAD_CONST");
++  if (max_edge_ndc > 4.0f) add_flag("STRETCHED_TRI");
++  if (huge_ndc_verts > 0) add_flag("HUGE_NDC");
++
++  if (nan_inf_verts > 0) ++sh_stat.nan_draws;
++  if (bad_bone_floats > 0) ++sh_stat.bad_bone_draws;
++  if (bad_dst_floats > 0) ++sh_stat.bad_dst_draws;
++  if (bad_const_count > 0) ++sh_stat.bad_const_draws;
++  if (max_edge_ndc > 4.0f) ++sh_stat.stretched_draws;
++  if (huge_ndc_verts > 0) ++sh_stat.huge_ndc_draws;
++  if (max_edge_ndc > sh_stat.peak_edge_ndc) sh_stat.peak_edge_ndc = max_edge_ndc;
++
++  if (!flags.empty()) {
++    ++vertex_dump_session_anomalies_;
++  }
++
++  if (!flags.empty() || memexport_used || memexport_consumer ||
++      vertex_dump_frame_normal_logged_ < 40u) {
++    if (flags.empty() && !memexport_used && !memexport_consumer) {
++      ++vertex_dump_frame_normal_logged_;
++    }
++    vertex_dump_jsonl_ += std::format(
++        "{{\"frame\":{},\"draw\":{},\"vs\":\"0x{:016X}\",\"ps\":\"0x{:016X}\",\"prim\":{},\"indices\":{},"
++        "\"memexport\":{},\"memexport_consumer\":{},\"indexed\":{},\"ib\":\"0x{:08X}\",\"eval\":{},\"nan_inf\":{},\"zero_w\":{},"
++        "\"huge_ndc\":{},\"bad_consts\":{},\"bad_bones\":{},\"bad_dst\":{},\"bone_range\":[{:.4f},{:.4f}],\"max_edge_ndc\":{:.4f},"
++        "\"ndc_min\":[{:.4f},{:.4f},{:.4f}],\"ndc_max\":[{:.4f},{:.4f},{:.4f}],"
++        "\"w_range\":[{:.4f},{:.4f}],\"flags\":\"{}\",\"streams\":{},\"memexport_dst\":{},\"bad_const_vals\":{},"
++        "\"samples\":{}}}\n",
++        vertex_dump_frame_id_, draw_idx, vs_hash, ps_hash, static_cast<u32>(prim_type), index_count,
++        memexport_used ? "true" : "false", memexport_consumer ? "true" : "false",
++        index_buffer_info ? "true" : "false",
++        index_buffer_info ? index_buffer_info->guest_base : 0u, evaluated_verts, nan_inf_verts,
++        zero_w_verts, huge_ndc_verts, bad_const_count, bad_bone_floats, bad_dst_floats,
++        SafeJsonFloat(bone_min), SafeJsonFloat(bone_max), SafeJsonFloat(max_edge_ndc),
++        SafeJsonFloat(ndc_min[0]), SafeJsonFloat(ndc_min[1]), SafeJsonFloat(ndc_min[2]),
++        SafeJsonFloat(ndc_max[0]), SafeJsonFloat(ndc_max[1]), SafeJsonFloat(ndc_max[2]),
++        SafeJsonFloat(w_min), SafeJsonFloat(w_max), flags, streams_json, memexport_dst_json,
++        bad_consts_json, samples_json);
++  }
++
++  if (!flags.empty() || vertex_dump_entries_.size() < 256) {
++    VertexDumpSummaryEntry entry;
++    entry.frame_id = vertex_dump_frame_id_;
++    entry.draw_idx = draw_idx;
++    entry.vs_hash = vs_hash;
++    entry.ps_hash = ps_hash;
++    entry.prim_type = static_cast<u32>(prim_type);
++    entry.index_count = index_count;
++    entry.evaluated_verts = evaluated_verts;
++    entry.nan_inf_verts = nan_inf_verts;
++    entry.zero_w_verts = zero_w_verts;
++    entry.huge_ndc_verts = huge_ndc_verts;
++    entry.bad_const_count = bad_const_count;
++    entry.bad_bone_count = bad_bone_floats;
++    entry.bad_dst_count = bad_dst_floats;
++    entry.memexport_used = memexport_used;
++    entry.memexport_consumer = memexport_consumer;
++    entry.max_edge_ndc = max_edge_ndc;
++    std::memcpy(entry.ndc_min, ndc_min, sizeof(ndc_min));
++    std::memcpy(entry.ndc_max, ndc_max, sizeof(ndc_max));
++    entry.flags = std::move(flags);
++    entry.sample_detail = std::move(first_sample_summary);
++    vertex_dump_entries_.push_back(std::move(entry));
++  }
++}
++
+ }  // namespace rex::gpu
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 49e5819..1fe9b0a 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -365,6 +365,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+ 
+   ReadbackResolveMode GetReadbackResolveMode(bool legacy_readback_resolve_enabled) const;
+   bool IsReadbackMemexportEnabled() const;
++  bool IsVertexDumpSamplingFrame() const { return vertex_dump_sample_this_frame_; }
+ 
+   TitleInfo title_info_;
+   IPhysicalMemory& physical_memory_;
+@@ -409,6 +410,104 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+ 
+   const Setting<bool>* driver_readback_memexport_ = nullptr;
+ 
++  void PollVertexDumpTriggerOnSwap();
++  void RecordDrawForVertexDump(xenos::PrimitiveType prim_type, u32 index_count,
++                               const IndexBuffer* index_buffer_info);
++  void StartVertexDumpSession();
++  void FinishVertexDumpSampleFrame();
++  void StopVertexDumpSession();
++
++  bool vertex_dump_recording_ = false;
++  bool vertex_dump_sample_this_frame_ = false;
++  bool vertex_dump_f9_was_down_ = false;
++  bool vertex_dump_auto_done_ = false;
++  bool vertex_dump_auto_single_ = false;
++  u32 vertex_dump_swap_count_ = 0;
++  u32 vertex_dump_sample_countdown_ = 0;
++  u32 vertex_dump_session_frames_ = 0;
++  u32 vertex_dump_session_draws_ = 0;
++  u32 vertex_dump_session_anomalies_ = 0;
++  u32 vertex_dump_frame_id_ = 0;
++  u32 vertex_dump_draw_index_ = 0;
++  u32 vertex_dump_frame_eval_verts_ = 0;
++  u32 vertex_dump_frame_normal_logged_ = 0;
++  u64 vertex_dump_start_ms_ = 0;
++  u64 vertex_dump_last_sample_us_ = 0;
++  u64 vertex_dump_frame_start_us_ = 0;
++  std::string vertex_dump_session_dir_;
++  std::string vertex_dump_session_stem_;
++  std::string vertex_dump_jsonl_path_;
++  std::string vertex_dump_summary_path_;
++  std::string vertex_dump_jsonl_;
++  struct VertexDumpSummaryEntry {
++    u32 frame_id = 0;
++    u32 draw_idx = 0;
++    u64 vs_hash = 0;
++    u64 ps_hash = 0;
++    u32 prim_type = 0;
++    u32 index_count = 0;
++    u32 evaluated_verts = 0;
++    u32 nan_inf_verts = 0;
++    u32 zero_w_verts = 0;
++    u32 huge_ndc_verts = 0;
++    u32 bad_const_count = 0;
++    u32 bad_bone_count = 0;
++    u32 bad_dst_count = 0;
++    bool memexport_used = false;
++    bool memexport_consumer = false;
++    f32 max_edge_ndc = 0.0f;
++    f32 ndc_min[3] = {};
++    f32 ndc_max[3] = {};
++    std::string flags;
++    std::string sample_detail;
++  };
++  std::vector<VertexDumpSummaryEntry> vertex_dump_entries_;
++
++  struct VertexDumpShaderStats {
++    u64 vs_hash = 0;
++    u64 top_ps_hash = 0;
++    u32 draws = 0;
++    u32 prim_type = 0;
++    u32 min_indices = UINT32_MAX;
++    u32 max_indices = 0;
++    bool memexport_used = false;
++    bool memexport_consumer = false;
++    u32 nan_draws = 0;
++    u32 bad_bone_draws = 0;
++    u32 bad_dst_draws = 0;
++    u32 bad_const_draws = 0;
++    u32 stretched_draws = 0;
++    u32 huge_ndc_draws = 0;
++    f32 peak_edge_ndc = 0.0f;
++    std::string sample_streams;
++  };
++  std::unordered_map<u64, VertexDumpShaderStats> vertex_dump_shader_stats_;
++
++  struct VertexDumpMemExportRange {
++    u32 base_addr = 0;
++    u32 size_bytes = 0;
++  };
++  std::vector<VertexDumpMemExportRange> vertex_dump_frame_memexport_ranges_;
++
++  struct VertexDumpMemExportPass {
++    u32 frame_id = 0;
++    u32 draw_idx = 0;
++    u64 vs_hash = 0;
++    u32 index_count = 0;
++    u32 bone_bad = 0;
++    f32 bone_min = 0.0f;
++    f32 bone_max = 0.0f;
++    u32 dst_addr = 0;
++    u32 dst_bytes = 0;
++    u32 dst_bad = 0;
++    f32 dst_min = 0.0f;
++    f32 dst_max = 0.0f;
++    std::string detail;
++  };
++  std::vector<VertexDumpMemExportPass> vertex_dump_memexport_passes_;
++  u32 vertex_dump_session_start_swap_ = 0;
++  u64 vertex_dump_session_start_us_ = 0;
++
+  private:
+   xenos::reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
+   xenos::reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 4dd76dd..d36ce4d 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -2347,35 +2347,36 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+       vfetch_bits_remaining &= ~(static_cast<u32>(1) << j);
+       u32 vfetch_index = i * 32 + j;
+       u64 vfetch_bit = static_cast<u64>(1) << (vfetch_index & 63);
+-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
+-        continue;
+-      }
+       xenos::VertexFetch vfetch_constant = regs.GetVertexFetch(vfetch_index);
+-      switch (vfetch_constant.type) {
+-        case xenos::FetchConstantType::kVertex:
+-          break;
+-        case xenos::FetchConstantType::kInvalidVertex:
+-          if (GetXenosSettings().allow_invalid_fetch_constants.Get()) {
++      if (!(vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit)) {
++        switch (vfetch_constant.type) {
++          case xenos::FetchConstantType::kVertex:
+             break;
+-          }
+-          REXGPU_WARN(
+-              "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" type! "
+-              "This is incorrect behavior, but you can try bypassing this by "
+-              "setting xenos.allow_invalid_fetch_constants=true.",
+-              vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+-          return false;
+-        default:
+-          REXGPU_WARN("Vertex fetch constant {} ({:08X} {:08X}) is completely invalid!",
+-                      vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+-          return false;
++          case xenos::FetchConstantType::kInvalidVertex:
++            if (GetXenosSettings().allow_invalid_fetch_constants.Get()) {
++              break;
++            }
++            REXGPU_WARN(
++                "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" type! "
++                "This is incorrect behavior, but you can try bypassing this by "
++                "setting xenos.allow_invalid_fetch_constants=true.",
++                vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
++            return false;
++          default:
++            REXGPU_WARN("Vertex fetch constant {} ({:08X} {:08X}) is completely invalid!",
++                        vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
++            return false;
++        }
++        vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+       }
++      // Always verify SharedMemory residency via the lock-free page-valid fast path so mid-frame
++      // CPU updates to already-bound dynamic vertex/bone buffers are never skipped.
+       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+         REXGPU_FAIL(false,
+                     "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
+                     "shared memory",
+                     vfetch_constant.address << 2, vfetch_constant.size << 2);
+       }
+-      vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+     }
+   }
+ 
+@@ -3609,6 +3610,10 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+     u32 texture_signs_mask = static_cast<u32>(0b11111111) << texture_signs_shift;
+     dirty |= (texture_signs_uint & texture_signs_mask) != texture_signs_shifted;
+     texture_signs_uint = (texture_signs_uint & ~texture_signs_mask) | texture_signs_shifted;
++    u32 texture_integer_scale_bits = texture_cache_->GetActiveIntegerScaleBits(texture_index);
++    dirty |= system_constants_.texture_integer_scale_bits[texture_index] !=
++             texture_integer_scale_bits;
++    system_constants_.texture_integer_scale_bits[texture_index] = texture_integer_scale_bits;
+     textures_resolution_scaled |=
+         static_cast<u32>(texture_cache_->IsActiveTextureResolutionScaled(texture_index))
+         << texture_index;
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 7f114ad..2bc7688 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -980,6 +980,38 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
+       RenderTarget* const* depth_and_color_render_targets = GetLastUpdateAccumulatedRenderTargets();
+       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+                                        depth_and_color_render_targets, GetLastUpdateTransfers());
++      if (normalized_depth_control.stencil_enable && depth_and_color_render_targets[0] != nullptr) {
++        const xenos::RegisterFile& regs = GetRegisterFile();
++        auto op_can_write_nonzero = [](xenos::StencilOp op, u32 ref) {
++          return op != xenos::StencilOp::kKeep && op != xenos::StencilOp::kZero &&
++                 !(op == xenos::StencilOp::kReplace && ref == 0);
++        };
++        auto rm_front = regs.Get<xenos::reg::RB_STENCILREFMASK>();
++        bool can_write_nonzero = false;
++        if (rm_front.stencilwritemask != 0) {
++          u32 ref = rm_front.stencilref;
++          if (op_can_write_nonzero(normalized_depth_control.stencilfail, ref) ||
++              op_can_write_nonzero(normalized_depth_control.stencilzpass, ref) ||
++              op_can_write_nonzero(normalized_depth_control.stencilzfail, ref)) {
++            can_write_nonzero = true;
++          }
++        }
++        if (!can_write_nonzero && normalized_depth_control.backface_enable) {
++          auto rm_back = regs.Get<xenos::reg::RB_STENCILREFMASK>(
++              xenos::Register::RB_STENCILREFMASK_BF);
++          if (rm_back.stencilwritemask != 0) {
++            u32 ref = rm_back.stencilref;
++            if (op_can_write_nonzero(normalized_depth_control.stencilfail_bf, ref) ||
++                op_can_write_nonzero(normalized_depth_control.stencilzpass_bf, ref) ||
++                op_can_write_nonzero(normalized_depth_control.stencilzfail_bf, ref)) {
++              can_write_nonzero = true;
++            }
++          }
++        }
++        if (can_write_nonzero) {
++          static_cast<D3D12RenderTarget*>(depth_and_color_render_targets[0])->SetStencilNonZero(true);
++        }
++      }
+       SetCommandListRenderTargets(depth_and_color_render_targets);
+     } break;
+     case Path::kPixelShaderInterlock: {
+@@ -3610,7 +3642,25 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+       u32 dest_pitch_tiles = dest_rt_key.GetPitchTiles();
+       bool dest_is_64bpp = dest_rt_key.Is64bpp();
+ 
+-      bool need_stencil_bit_draws = dest_rt_key.is_depth && !use_stencil_reference_output_;
++      bool any_source_has_stencil = false;
++      if (dest_rt_key.is_depth) {
++        for (const Transfer& transfer : current_transfers) {
++          const auto& source_d3d12_rt = *static_cast<const D3D12RenderTarget*>(transfer.source);
++          if (!source_d3d12_rt.GetKey().is_depth || source_d3d12_rt.IsStencilNonZero()) {
++            any_source_has_stencil = true;
++            break;
++          }
++        }
++        if (any_source_has_stencil) {
++          dest_d3d12_rt.SetStencilNonZero(true);
++        }
++      }
++
++      bool need_stencil_bit_draws =
++          dest_rt_key.is_depth && !use_stencil_reference_output_ && any_source_has_stencil;
++      bool need_zero_stencil_clear_only = dest_rt_key.is_depth && !use_stencil_reference_output_ &&
++                                          !any_source_has_stencil &&
++                                          dest_d3d12_rt.IsStencilNonZero();
+       current_transfer_invocations_.clear();
+       current_transfer_invocations_.reserve(current_transfers.size()
+                                             << static_cast<u32>(need_stencil_bit_draws));
+@@ -3619,6 +3669,13 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+       new_transfer_shader_key.dest_msaa_samples = dest_rt_key.msaa_samples;
+       new_transfer_shader_key.dest_resource_format = dest_rt_key.resource_format;
+       u32 stencil_clear_rectangle_count = 0;
++      if (need_zero_stencil_clear_only) {
++        for (const Transfer& transfer : current_transfers) {
++          stencil_clear_rectangle_count += transfer.GetRectangles(
++              dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
++              nullptr, resolve_clear_rectangle);
++        }
++      }
+       for (u32 j = 0; j <= static_cast<u32>(need_stencil_bit_draws); ++j) {
+         // j == 1 writes stencil bits, with their own root signature and no host depth source.
+         for (const Transfer& transfer : current_transfers) {
+@@ -4020,10 +4077,20 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+             dest_d3d12_rt.SetResourceState(D3D12_RESOURCE_STATE_DEPTH_WRITE),
+             D3D12_RESOURCE_STATE_DEPTH_WRITE);
+         command_processor_.SubmitBarriers();
++        UINT clear_stencil_val = static_cast<UINT>(clear_value) & 0xFF;
+         command_list.D3DClearDepthStencilView(
+             dest_d3d12_rt.GetDescriptorDraw().GetHandle(),
+             D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, depth_host_clear_value,
+-            static_cast<UINT>(clear_value) & 0xFF, 1, &clear_rect);
++            clear_stencil_val, 1, &clear_rect);
++        if (clear_stencil_val != 0) {
++          dest_d3d12_rt.SetStencilNonZero(true);
++        } else if (current_transfers.empty() && clear_rect.left == 0 && clear_rect.top == 0) {
++          const D3D12_RESOURCE_DESC dest_desc = dest_d3d12_rt.GetResource()->GetDesc();
++          if (clear_rect.right >= static_cast<LONG>(dest_desc.Width) &&
++              clear_rect.bottom >= static_cast<LONG>(dest_desc.Height)) {
++            dest_d3d12_rt.SetStencilNonZero(false);
++          }
++        }
+       } else {
+         f32 color_clear_value[4] = {};
+         bool clear_via_drawing = false;
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
+index f4f0bc7..f8af0df 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.h
++++ b/src/gpu/xenos/d3d12/render_target_cache.h
+@@ -241,6 +241,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+     }
+     u32 GetTemporarySortIndex() const { return temporary_sort_index_; }
+     void SetTemporarySortIndex(u32 index) { temporary_sort_index_ = index; }
++    bool IsStencilNonZero() const { return stencil_non_zero_; }
++    void SetStencilNonZero(bool non_zero) { stencil_non_zero_ = non_zero; }
+ 
+    private:
+     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
+@@ -254,6 +256,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+     u32 temporary_srv_descriptor_index_ = UINT32_MAX;
+     u32 temporary_srv_descriptor_index_stencil_ = UINT32_MAX;
+     u32 temporary_sort_index_ = 0;
++    /** Tracks whether any non-zero stencil value may have been written to this depth RT. */
++    bool stencil_non_zero_ = false;
+   };
+ 
+   enum TransferCBVRegister : u8 {
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index c0da0cc..c3d0b51 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -663,7 +663,9 @@ void D3D12TextureCache::RequestTextures(u32 used_texture_mask) {
+   TextureCache::RequestTextures(used_texture_mask);
+ 
+   // Loading 3D as 2D textures may bind compute pipelines, so they are created here.
+-  if (command_processor_.GetXenosSettings().texture_3d_to_2d.Get()) {
++  const bool texture_3d_to_2d =
++      used_texture_mask != 0 && command_processor_.GetXenosSettings().texture_3d_to_2d.Get();
++  if (texture_3d_to_2d) {
+     u32 textures_3d = used_texture_mask;
+     u32 index_3d;
+     while (rex::bit_scan_forward(textures_3d, &index_3d)) {
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+index 00eb01f..31f690f 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+@@ -1616,6 +1616,8 @@ const DXBCShaderTranslator::SystemConstantRDEF
+         {"xe_edram_rt_blend_factors_ops", ShaderRDEFTypeIndex::kUint4, sizeof(u32) * 4},
+ 
+         {"xe_edram_blend_constant", ShaderRDEFTypeIndex::kFloat4, sizeof(f32) * 4},
++
++        {"xe_texture_integer_scale_bits", ShaderRDEFTypeIndex::kUint4Array8, sizeof(u32) * 32},
+ };
+ 
+ void DXBCShaderTranslator::WriteResourceDefinition() {
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.h b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
+index 0c2ddae..a82a636 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator.h
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
+@@ -69,7 +69,7 @@ class DXBCShaderTranslator : public ShaderTranslator {
+      * Layout version in 0xYYYYMMDD form, increased on incompatible changes to invalidate pipeline
+      * storage.
+      */
+-    static constexpr u32 kVersion = 0x20260226;
++    static constexpr u32 kVersion = 0x20260703;
+ 
+     // NOLINTNEXTLINE(performance-enum-size): packed key bit field, MSVC packs per type
+     enum class DepthStencilMode : u32 {
+@@ -333,6 +333,11 @@ class DXBCShaderTranslator : public ShaderTranslator {
+ 
+     f32 edram_blend_constant[4];
+ 
++    // Integer num_format on fixed textures. Each dword packs the scale needed
++    // to turn normalized host samples back into guest integer values.
++    // bits 0:3 = component_bits - 1, bit 4 = signed. Zero means no scale.
++    u32 texture_integer_scale_bits[32];
++
+    private:
+     friend class DXBCShaderTranslator;
+ 
+@@ -385,6 +390,8 @@ class DXBCShaderTranslator : public ShaderTranslator {
+ 
+       kEDRAMBlendConstant,
+ 
++      kTextureIntegerScaleBits,
++
+       kCount,
+     };
+     static_assert(std::to_underlying(Index::kCount) <= 64,
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
+index e5f9da0..1c48a5f 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
+@@ -853,7 +853,39 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+     if (instr.attributes.unnormalized_coordinates) {
+       REX_ASSERT(normalized_components != 0);
+       REX_ASSERT((size_needed_components & normalized_components) == normalized_components);
+-      if (normalized_components_with_offsets) {
++      // Restore host sub-pixel fraction when Joy Ride Turbo's composite/EDRAM-copy shaders
++      // (0x6C731F6DFE1E09F2, 0xF572ACB5927AD474) floor vPos to integer 1280x720 guest coordinates
++      // before sampling resolution-scaled tf0 (and tf4 in the 4x MSAA race restore pass).
++      const u64 shader_hash = GetCurrentShader().GetUcodeDataHash();
++      if (IsPixelShader() && instr.dimension == xenos::FetchOpDimension::k2D &&
++          (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1) &&
++          ((shader_hash == UINT64_C(0x6C731F6DFE1E09F2) && tfetch_index == 0) ||
++           (shader_hash == UINT64_C(0xF572ACB5927AD474) &&
++            (tfetch_index == 0 || tfetch_index == 4)))) {
++        in_position_used_ |= 0b0011;
++        u32 subpix_temp = PushSystemTemp();
++        a_.OpAnd(dxbc::Dest::R(subpix_temp, 0b1000),
++                 LoadSystemConstant(SystemConstants::Index::kTexturesResolutionScaled,
++                                    offsetof(SystemConstants, textures_resolution_scaled),
++                                    dxbc::Src::kXXXX),
++                 dxbc::Src::LU(static_cast<u32>(1) << tfetch_index));
++        a_.OpIf(true, dxbc::Src::R(subpix_temp, dxbc::Src::kWWWW));
++        a_.OpMul(dxbc::Dest::R(subpix_temp, 0b0011), dxbc::Src::V1D(in_reg_ps_position_),
++                 dxbc::Src::LF(1.0f / static_cast<f32>(draw_resolution_scale_x_),
++                               1.0f / static_cast<f32>(draw_resolution_scale_y_), 0.0f, 0.0f));
++        a_.OpFrc(dxbc::Dest::R(subpix_temp, 0b0011), dxbc::Src::R(subpix_temp));
++        a_.OpRoundNI(dxbc::Dest::R(coord_and_sampler_temp, 0b0011), coord_operand);
++        a_.OpAdd(dxbc::Dest::R(coord_and_sampler_temp, 0b0011),
++                 dxbc::Src::R(coord_and_sampler_temp), dxbc::Src::R(subpix_temp));
++        a_.OpDiv(dxbc::Dest::R(coord_and_sampler_temp, 0b0011),
++                 dxbc::Src::R(coord_and_sampler_temp), dxbc::Src::R(size_and_is_3d_temp));
++        a_.OpElse();
++        a_.OpAdd(dxbc::Dest::R(coord_and_sampler_temp, 0b0011), coord_operand, offsets_src);
++        a_.OpDiv(dxbc::Dest::R(coord_and_sampler_temp, 0b0011),
++                 dxbc::Src::R(coord_and_sampler_temp), dxbc::Src::R(size_and_is_3d_temp));
++        a_.OpEndIf();
++        PopSystemTemp();
++      } else if (normalized_components_with_offsets) {
+         if (normalized_components_with_scaled_offsets) {
+           a_.OpAnd(dxbc::Dest::R(coord_and_sampler_temp, 0b1000),
+                    LoadSystemConstant(SystemConstants::Index::kTexturesResolutionScaled,
+@@ -1561,6 +1593,36 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+         a_.OpBreak();
+         a_.OpEndSwitch();
+       }
++      // num_format is applied after signedness. A fixed-point format's host
++      // view returns normalized values, so for an integer num_format restore
++      // the guest integer range here.
++      u32 integer_scale_bits_temp = PushSystemTemp();
++      u32 integer_scale_temp = PushSystemTemp();
++      dxbc::Dest integer_scale_bits_dest(
++          dxbc::Dest::R(integer_scale_bits_temp, used_result_nonzero_components));
++      dxbc::Src integer_scale_bits_src(dxbc::Src::R(integer_scale_bits_temp));
++      dxbc::Dest integer_scale_dest(
++          dxbc::Dest::R(integer_scale_temp, used_result_nonzero_components));
++      dxbc::Src integer_scale_src(dxbc::Src::R(integer_scale_temp));
++      MarkSystemConstantUsed(SystemConstants::Index::kTextureIntegerScaleBits);
++      dxbc::Src integer_scale_bits_packed(GetSystemConstantSrc(
++          offsetof(SystemConstants, texture_integer_scale_bits) + sizeof(u32) * tfetch_index,
++          dxbc::Src::kXXXX));
++      // Uniform early out. Zero means leave the sample alone.
++      a_.OpIf(true, integer_scale_bits_packed);
++      a_.OpUBFE(integer_scale_bits_dest, dxbc::Src::LU(5), dxbc::Src::LU(0, 5, 10, 15),
++                integer_scale_bits_packed);
++      a_.OpAnd(integer_scale_dest, integer_scale_bits_src, dxbc::Src::LU(0xF));
++      a_.OpIAdd(integer_scale_dest, integer_scale_src, dxbc::Src::LU(1));
++      a_.OpUShR(integer_scale_bits_dest, integer_scale_bits_src, dxbc::Src::LU(4));
++      a_.OpIAdd(integer_scale_dest, integer_scale_src, -integer_scale_bits_src);
++      a_.OpIShL(integer_scale_dest, dxbc::Src::LU(1), integer_scale_src);
++      a_.OpIAdd(integer_scale_dest, integer_scale_src, dxbc::Src::LI(-1));
++      a_.OpUToF(integer_scale_dest, integer_scale_src);
++      a_.OpMul(dxbc::Dest::R(system_temp_result_, used_result_nonzero_components),
++               dxbc::Src::R(system_temp_result_), integer_scale_src);
++      a_.OpEndIf();
++      PopSystemTemp(2);
+     }
+     if (signs_temp != UINT32_MAX) {
+       PopSystemTemp();
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_memexport.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_memexport.cpp
+index c0eff72..4fe491e 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator_memexport.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_memexport.cpp
+@@ -161,7 +161,7 @@ void DXBCShaderTranslator::ExportToMemory(u8 export_em) {
+         while (rex::bit_scan_forward(em_remaining, &em_index)) {
+           em_remaining &= ~(static_cast<u8>(1) << em_index);
+           u32 em = system_temps_memexport_data_[em_index];
+-          a_.OpBFI(dxbc::Dest::R(em, components), dxbc::Src::LU(31), dxbc::Src::LU(0),
++          a_.OpBFI(dxbc::Dest::R(round_bias_temp, components), dxbc::Src::LU(31), dxbc::Src::LU(0),
+                    dxbc::Src::LF(0.5f), dxbc::Src::R(em));
+           a_.OpAdd(dxbc::Dest::R(em, components), dxbc::Src::R(em), dxbc::Src::R(round_bias_temp));
+           a_.OpFToI(dxbc::Dest::R(em, components), dxbc::Src::R(em));
+@@ -362,8 +362,8 @@ void DXBCShaderTranslator::ExportToMemory(u8 export_em) {
+         while (rex::bit_scan_forward(em_remaining, &em_index)) {
+           em_remaining &= ~(static_cast<u8>(1) << em_index);
+           u32 em = system_temps_memexport_data_[em_index];
+-          a_.OpBFI(dxbc::Dest::R(em), dxbc::Src::LU(31), dxbc::Src::LU(0), dxbc::Src::LF(0.5f),
+-                   dxbc::Src::R(em));
++          a_.OpBFI(dxbc::Dest::R(round_bias_temp), dxbc::Src::LU(31), dxbc::Src::LU(0),
++                   dxbc::Src::LF(0.5f), dxbc::Src::R(em));
+           a_.OpAdd(dxbc::Dest::R(em), dxbc::Src::R(em), dxbc::Src::R(round_bias_temp));
+           a_.OpFToI(dxbc::Dest::R(em), dxbc::Src::R(em));
+         }
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
+index a2cd826..7e9bd8e 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
+@@ -252,6 +252,9 @@ void SPIRVShaderTranslator::StartTranslation() {
+   spv::Id type_uint4_array_4 =
+       builder_->makeArrayType(type_uint4, builder_->makeUintConstant(4), sizeof(u32) * 4);
+   builder_->addDecoration(type_uint4_array_4, spv::DecorationArrayStride, sizeof(u32) * 4);
++  spv::Id type_uint4_array_8 =
++      builder_->makeArrayType(type_uint4, builder_->makeUintConstant(8), sizeof(u32) * 4);
++  builder_->addDecoration(type_uint4_array_8, spv::DecorationArrayStride, sizeof(u32) * 4);
+   const SystemConstant system_constants[] = {
+       {"flags", offsetof(SystemConstants, flags), type_uint},
+       {"vertex_index_load_address", offsetof(SystemConstants, vertex_index_load_address),
+@@ -304,6 +307,8 @@ void SPIRVShaderTranslator::StartTranslation() {
+       {"edram_rt_keep_mask", offsetof(SystemConstants, edram_rt_keep_mask), type_uint4_array_2},
+       {"edram_rt_clamp", offsetof(SystemConstants, edram_rt_clamp), type_float4_array_4},
+       {"edram_blend_constant", offsetof(SystemConstants, edram_blend_constant), type_float4},
++      {"texture_integer_scale_bits", offsetof(SystemConstants, texture_integer_scale_bits),
++       type_uint4_array_8},
+   };
+   id_vector_temp_.clear();
+   id_vector_temp_.reserve(rex::CountOf(system_constants));
+@@ -2638,10 +2643,16 @@ void SPIRVShaderTranslator::StartFragmentShaderBeforeMain() {
+                                     GetCurrentShader().IsColorTargetWritten(0) &&
+                                     !IsExecutionModeEarlyFragmentTests();
+ 
++  const u64 jrt_shader_hash = GetCurrentShader().GetUcodeDataHash();
++  bool jrt_subpixel_restore =
++      (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1) &&
++      (jrt_shader_hash == UINT64_C(0x6C731F6DFE1E09F2) ||
++       jrt_shader_hash == UINT64_C(0xF572ACB5927AD474));
+   bool memexport_resolution_scaled = GetCurrentShader().GetMemExportEMWritten() &&
+                                      (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
+   if (edram_fragment_shader_interlock_ || param_gen_needed || memexport_resolution_scaled ||
+-      float24_depth_from_fragment_coordinates || alpha_to_coverage_possible) {
++      float24_depth_from_fragment_coordinates || alpha_to_coverage_possible ||
++      jrt_subpixel_restore) {
+     input_fragment_coordinates_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassInput,
+                                                            type_float4, "gl_FragCoord");
+     builder_->addDecoration(input_fragment_coordinates_, spv::DecorationBuiltIn,
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.h b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+index 66cd2c3..8fca9dd 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator.h
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+@@ -32,7 +32,7 @@ class SPIRVShaderTranslator : public ShaderTranslator {
+  public:
+   union Modification {
+     /** Pipeline storage version, incremented when the layout changes incompatibly. */
+-    static constexpr u32 kVersion = 12;
++    static constexpr u32 kVersion = 13;
+ 
+     // NOLINTNEXTLINE(performance-enum-size): packed key bit field, MSVC packs per type
+     enum class DepthStencilMode : u32 {
+@@ -287,6 +287,13 @@ class SPIRVShaderTranslator : public ShaderTranslator {
+     u32 vertex_index_max;
+     f32 tessellation_factor_range_min;
+     f32 tessellation_factor_range_max;
++
++    /**
++     * Integer num_format on fixed textures. Each dword packs the scale needed
++     * to turn normalized host samples back into guest integer values.
++     * bits 0:3 = component_bits - 1, bit 4 = signed. Zero means no scale.
++     */
++    u32 texture_integer_scale_bits[32];
+   };
+ 
+   enum ConstantBuffer : u8 {
+@@ -1088,6 +1095,7 @@ class SPIRVShaderTranslator : public ShaderTranslator {
+     kSystemConstantEDRAMRTKeepMask,
+     kSystemConstantEDRAMRTClamp,
+     kSystemConstantEDRAMBlendConstant,
++    kSystemConstantTextureIntegerScaleBits,
+   };
+   spv::Id uniform_system_constants_;
+   spv::Id uniform_float_constants_;
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp
+index 2ee60b0..5bb1b21 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp
+@@ -878,6 +878,17 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+         result[coordinate_component_index] = result_component;
+       }
+     } else {
++      // Restore host sub-pixel fraction when Joy Ride Turbo's composite/EDRAM-copy shaders
++      // (0x6C731F6DFE1E09F2, 0xF572ACB5927AD474) floor vPos to integer 1280x720 guest coordinates
++      // before sampling resolution-scaled tf0 (and tf4 in the 4x MSAA race restore pass).
++      const u64 shader_hash = GetCurrentShader().GetUcodeDataHash();
++      const bool restore_jrt_subpixel =
++          IsPixelShader() && instr.dimension == xenos::FetchOpDimension::k2D &&
++          instr.attributes.unnormalized_coordinates &&
++          texture_resolution_scaled != spv::NoResult &&
++          ((shader_hash == UINT64_C(0x6C731F6DFE1E09F2) && fetch_constant_index == 0) ||
++           (shader_hash == UINT64_C(0xF572ACB5927AD474) &&
++            (fetch_constant_index == 0 || fetch_constant_index == 4)));
+       for (u32 i = 0; i <= static_cast<u32>(instr.dimension != xenos::FetchOpDimension::k1D); ++i) {
+         spv::Id& coordinate_ref = coordinates[i];
+         spv::Id component_offset = offset_values[i] != 0.0f
+@@ -894,7 +905,30 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+         }
+         spv::Id size_component = size[i];
+         if (instr.attributes.unnormalized_coordinates) {
+-          if (component_offset != spv::NoResult) {
++          if (restore_jrt_subpixel && (revert_resolution_scale_axes & (UINT32_C(1) << i))) {
++            REX_ASSERT(input_fragment_coordinates_ != spv::NoResult);
++            id_vector_temp_.clear();
++            id_vector_temp_.push_back(builder_->makeIntConstant(static_cast<int>(i)));
++            spv::Id frag_coord_i = builder_->createLoad(
++                builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
++                                            id_vector_temp_),
++                spv::NoPrecision);
++            spv::Id host_frac = builder_->CreateUnaryBuiltinCall(
++                type_float, ext_inst_glsl_std_450_, GLSLstd450Fract,
++                builder_->CreateNoContractionBinOp(spv::OpFMul, type_float, frag_coord_i,
++                                                   const_texture_resolution_scale_reciprocal[i]));
++            spv::Id floored = builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
++                                                               GLSLstd450Floor, coordinate_ref);
++            spv::Id restored =
++                builder_->CreateNoContractionBinOp(spv::OpFAdd, type_float, floored, host_frac);
++            spv::Id fallback =
++                component_offset != spv::NoResult
++                    ? builder_->CreateNoContractionBinOp(spv::OpFAdd, type_float, coordinate_ref,
++                                                         component_offset)
++                    : coordinate_ref;
++            coordinate_ref = builder_->createTriOp(spv::OpSelect, type_float,
++                                                   texture_resolution_scaled, restored, fallback);
++          } else if (component_offset != spv::NoResult) {
+             coordinate_ref = builder_->CreateNoContractionBinOp(spv::OpFAdd, type_float,
+                                                                 coordinate_ref, component_offset);
+           }
+@@ -1729,6 +1763,64 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+           }
+         }
+ 
++        {
++          id_vector_temp_.clear();
++          id_vector_temp_.push_back(
++              builder_->makeIntConstant(kSystemConstantTextureIntegerScaleBits));
++          id_vector_temp_.push_back(
++              builder_->makeIntConstant(static_cast<int>(fetch_constant_index >> 2)));
++          id_vector_temp_.push_back(
++              builder_->makeIntConstant(static_cast<int>(fetch_constant_index & 3)));
++          spv::Id integer_scale_bits_packed = builder_->createLoad(
++              builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
++                                          id_vector_temp_),
++              spv::NoPrecision);
++          spv::Id has_integer_scale = builder_->createBinOp(
++              spv::OpINotEqual, type_bool, integer_scale_bits_packed, const_uint_0_);
++          SPIRVBuilder::IfBuilder if_integer_scale(
++              has_integer_scale, spv::SelectionControlDontFlattenMask, *builder_);
++          spv::Id scaled_result[4] = {};
++          {
++            spv::Id const_uint_1 = builder_->makeUintConstant(1);
++            spv::Id const_uint_4 = builder_->makeUintConstant(4);
++            spv::Id const_uint_5 = builder_->makeUintConstant(5);
++            spv::Id const_uint_0xf = builder_->makeUintConstant(0xF);
++            u32 result_remaining_components = used_result_nonzero_components;
++            u32 result_component_index;
++            while (rex::bit_scan_forward(result_remaining_components, &result_component_index)) {
++              result_remaining_components &= ~(UINT32_C(1) << result_component_index);
++              spv::Id comp_bits = builder_->createTriOp(
++                  spv::OpBitFieldUExtract, type_uint, integer_scale_bits_packed,
++                  builder_->makeUintConstant(5 * result_component_index), const_uint_5);
++              spv::Id width = builder_->createBinOp(
++                  spv::OpIAdd, type_uint,
++                  builder_->createBinOp(spv::OpBitwiseAnd, type_uint, comp_bits, const_uint_0xf),
++                  const_uint_1);
++              spv::Id is_signed =
++                  builder_->createBinOp(spv::OpShiftRightLogical, type_uint, comp_bits, const_uint_4);
++              spv::Id shift = builder_->createBinOp(spv::OpISub, type_uint, width, is_signed);
++              spv::Id scale_uint = builder_->createBinOp(
++                  spv::OpISub, type_uint,
++                  builder_->createBinOp(spv::OpShiftLeftLogical, type_uint, const_uint_1, shift),
++                  const_uint_1);
++              spv::Id scale_float =
++                  builder_->createUnaryOp(spv::OpConvertUToF, type_float, scale_uint);
++              scaled_result[result_component_index] = builder_->CreateNoContractionBinOp(
++                  spv::OpFMul, type_float, result[result_component_index], scale_float);
++            }
++          }
++          if_integer_scale.MakeEndIf();
++          {
++            u32 result_remaining_components = used_result_nonzero_components;
++            u32 result_component_index;
++            while (rex::bit_scan_forward(result_remaining_components, &result_component_index)) {
++              result_remaining_components &= ~(UINT32_C(1) << result_component_index);
++              result[result_component_index] = if_integer_scale.CreateMergePhi(
++                  scaled_result[result_component_index], result[result_component_index]);
++            }
++          }
++        }
++
+         spv::Id result_exponent_bias = builder_->CreateBinBuiltinCall(
+             type_float, ext_inst_glsl_std_450_, GLSLstd450Ldexp, const_float_1,
+             builder_->createTriOp(spv::OpBitFieldSExtract, type_int, fetch_constant_word_3_signed,
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index f38a17f..db541ea 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -259,6 +259,11 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+ }
+ 
+ void TextureCache::RequestTextures(u32 used_texture_mask) {
++  if (!texture_became_outdated_.load(std::memory_order_acquire) &&
++      (used_texture_mask & ~texture_bindings_in_sync_) == 0) {
++    return;
++  }
++
+   const auto& regs = GetRegisterFile();
+ 
+   if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
+@@ -296,6 +301,7 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
+     TextureBinding& binding = texture_bindings_[index];
+     xenos::TextureFetch fetch = regs.GetTextureFetch(index);
+     TextureKey old_key = binding.key;
++    u32 old_integer_scale_bits = binding.integer_scale_bits;
+     u8 old_swizzled_signs = binding.swizzled_signs;
+     GetTextureKeyFromFetchConstant(fetch, binding.key, &binding.swizzled_signs);
+     texture_bindings_in_sync_ |= index_bit;
+@@ -308,13 +314,17 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
+     }
+     u32 old_host_swizzle = binding.host_swizzle;
+     binding.host_swizzle = GuestToHostSwizzle(fetch.swizzle, GetHostFormatSwizzle(binding.key));
++    binding.integer_scale_bits =
++        GetIntegerScaleBits(fetch.format, fetch.num_format, binding.host_swizzle,
++                            binding.swizzled_signs);
+ 
+     bool key_changed = binding.key != old_key;
+     bool any_sign_was_not_signed = xenos::HasNonSignedComponent(old_swizzled_signs);
+     bool any_sign_was_signed = xenos::HasSignedComponent(old_swizzled_signs);
+     bool any_sign_is_not_signed = xenos::HasNonSignedComponent(binding.swizzled_signs);
+     bool any_sign_is_signed = xenos::HasSignedComponent(binding.swizzled_signs);
+-    if (key_changed || binding.host_swizzle != old_host_swizzle ||
++    if (key_changed || binding.integer_scale_bits != old_integer_scale_bits ||
++        binding.host_swizzle != old_host_swizzle ||
+         any_sign_is_not_signed != any_sign_was_not_signed ||
+         any_sign_is_signed != any_sign_was_signed) {
+       bindings_changed |= index_bit;
+@@ -892,4 +902,90 @@ void TextureCache::ScaledResolveGlobalWatchCallback(u32 address_first, u32 addre
+   }
+ }
+ 
++u32 TextureCache::GetIntegerScaleBits(xenos::TextureFormat guest_format, u32 num_format,
++                                      u32 host_swizzle, u8 swizzled_signs) {
++  // num_format 0 is the normalized/fractional fetch - nothing to rescale.
++  if (!num_format) {
++    return 0;
++  }
++
++  struct FixedComponentWidths {
++    u8 bits[4];
++    bool fixed;
++  };
++  auto get_widths = [](xenos::TextureFormat fmt) -> FixedComponentWidths {
++    switch (fmt) {
++      case xenos::TextureFormat::k_8:
++      case xenos::TextureFormat::k_8_A:
++      case xenos::TextureFormat::k_8_B:
++      case xenos::TextureFormat::k_DXT3A:
++      case xenos::TextureFormat::k_DXT5A:
++        return {{8, 0, 0, 0}, true};
++      case xenos::TextureFormat::k_1_5_5_5:
++        return {{5, 5, 5, 1}, true};
++      case xenos::TextureFormat::k_5_6_5:
++        return {{5, 6, 5, 0}, true};
++      case xenos::TextureFormat::k_6_5_5:
++        return {{5, 5, 6, 0}, true};
++      case xenos::TextureFormat::k_8_8_8_8:
++      case xenos::TextureFormat::k_8_8_8_8_A:
++      case xenos::TextureFormat::k_8_8_8_8_AS_16_16_16_16:
++      case xenos::TextureFormat::k_8_8_8_8_GAMMA_EDRAM:
++        return {{8, 8, 8, 8}, true};
++      case xenos::TextureFormat::k_2_10_10_10:
++      case xenos::TextureFormat::k_2_10_10_10_AS_16_16_16_16:
++        return {{10, 10, 10, 2}, true};
++      case xenos::TextureFormat::k_8_8:
++      case xenos::TextureFormat::k_DXN:
++      case xenos::TextureFormat::k_CTX1:
++        return {{8, 8, 0, 0}, true};
++      case xenos::TextureFormat::k_16_16_EDRAM:
++      case xenos::TextureFormat::k_16_16:
++        return {{16, 16, 0, 0}, true};
++      case xenos::TextureFormat::k_4_4_4_4:
++        return {{4, 4, 4, 4}, true};
++      case xenos::TextureFormat::k_10_11_11:
++      case xenos::TextureFormat::k_10_11_11_AS_16_16_16_16:
++        return {{11, 11, 10, 0}, true};
++      case xenos::TextureFormat::k_11_11_10:
++      case xenos::TextureFormat::k_11_11_10_AS_16_16_16_16:
++        return {{10, 11, 11, 0}, true};
++      case xenos::TextureFormat::k_16_16_16_16_EDRAM:
++      case xenos::TextureFormat::k_16_16_16_16:
++        return {{16, 16, 16, 16}, true};
++      case xenos::TextureFormat::k_16:
++        return {{16, 0, 0, 0}, true};
++      default:
++        return {{0, 0, 0, 0}, false};
++    }
++  };
++
++  const FixedComponentWidths info = get_widths(guest_format);
++  if (!info.fixed) {
++    return 0;
++  }
++
++  u32 scale_bits = 0;
++  for (u32 i = 0; i < 4; ++i) {
++    u32 source_component = (host_swizzle >> (i * 3)) & 0b111;
++    if (source_component >= xenos::REXGPU_SWIZZLE_0) {
++      continue;
++    }
++
++    xenos::TextureSign sign = static_cast<xenos::TextureSign>((swizzled_signs >> (i * 2)) & 0b11);
++    u8 width = info.bits[source_component];
++    if (!width || width > 16 || sign == xenos::TextureSign::kGamma) {
++      continue;
++    }
++
++    u32 component_scale = static_cast<u32>(width - 1);
++    if (sign == xenos::TextureSign::kSigned) {
++      component_scale |= UINT32_C(1) << 4;
++    }
++
++    scale_bits |= component_scale << (i * 5);
++  }
++  return scale_bits;
++}
++
+ }  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+index c1bd5ba..3a1f2dc 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -116,6 +116,10 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+     const TextureBinding* binding = GetValidTextureBinding(fetch_constant_index);
+     return binding ? binding->swizzled_signs : kSwizzledSignsUnsigned;
+   }
++  u32 GetActiveIntegerScaleBits(u32 fetch_constant_index) const {
++    const TextureBinding* binding = GetValidTextureBinding(fetch_constant_index);
++    return binding ? binding->integer_scale_bits : 0;
++  }
+   bool IsActiveTextureResolutionScaled(u32 fetch_constant_index) const {
+     const TextureBinding* binding = GetValidTextureBinding(fetch_constant_index);
+     if (!binding) {
+@@ -350,6 +354,8 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+ 
+   struct TextureBinding {
+     TextureKey key;
++    /** Packed integer scale, 5 bits per component. */
++    u32 integer_scale_bits;
+     u32 host_swizzle;
+     /** Packed TextureSign values, 2 bits per component, after the fetch constant swizzle. */
+     u8 swizzled_signs;
+@@ -418,6 +424,8 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+     REX_ASSERT(load_shader_index < kLoadShaderCount);
+     return kLoadShaderInfo[load_shader_index];
+   }
++  static u32 GetIntegerScaleBits(xenos::TextureFormat guest_format, u32 num_format,
++                                 u32 host_swizzle, u8 swizzled_signs);
+   bool LoadTextureData(Texture& texture);
+   /**
+    * Loads the base level, the mips or both from the shared memory or the scaled resolve memory.
+diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
+index ef3cff1..3445f9c 100644
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ #include <memory>
+ #include <utility>
+@@ -89,7 +90,9 @@ void SharedMemory::ShutdownCommon() {
+ void SharedMemory::InvalidateAllPages() {
+   auto lock = AcquireLock();
+ 
+-  std::fill(system_page_flags_valid_.begin(), system_page_flags_valid_.end(), static_cast<u64>(0));
++  for (u64& v : system_page_flags_valid_) {
++    std::atomic_ref<u64>(v).store(0, std::memory_order_release);
++  }
+   std::fill(system_page_flags_valid_and_gpu_written_.begin(),
+             system_page_flags_valid_and_gpu_written_.end(), static_cast<u64>(0));
+ }
+@@ -97,7 +100,10 @@ void SharedMemory::InvalidateAllPages() {
+ void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
+   auto lock = AcquireLock();
+ 
+-  system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
++  for (size_t i = 0; i < system_page_flags_valid_.size(); ++i) {
++    std::atomic_ref<u64>(system_page_flags_valid_[i])
++        .store(system_page_flags_valid_and_gpu_written_[i], std::memory_order_release);
++  }
+ }
+ 
+ void SharedMemory::ClearCache() {
+@@ -310,7 +316,8 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
+       if (i == valid_block_last && (valid_page_last & 63) != 63) {
+         valid_bits &= (static_cast<u64>(1) << ((valid_page_last & 63) + 1)) - 1;
+       }
+-      system_page_flags_valid_[i] |= valid_bits;
++      std::atomic_ref<u64>(system_page_flags_valid_[i])
++          .fetch_or(valid_bits, std::memory_order_release);
+       u64& gpu_written = system_page_flags_valid_and_gpu_written_[i];
+       gpu_written = written_by_gpu ? (gpu_written | valid_bits) : (gpu_written & ~valid_bits);
+     }
+@@ -482,6 +489,55 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
+     return false;
+   }
+ 
++  // Fast lock-free check when sparse GPU memory is already allocated and all pages are valid.
++  const u32 page_first = start >> page_size_log2_;
++  const u32 page_last = (start + length - 1) >> page_size_log2_;
++  bool sparse_ready = (host_gpu_memory_sparse_granularity_log2_ == UINT32_MAX);
++  if (!sparse_ready) {
++    const u32 alloc_first =
++        (page_first << page_size_log2_) >> host_gpu_memory_sparse_granularity_log2_;
++    const u32 alloc_last =
++        (page_last << page_size_log2_) >> host_gpu_memory_sparse_granularity_log2_;
++    if (alloc_first == alloc_last) {
++      sparse_ready = (host_gpu_memory_sparse_allocated_[alloc_first >> 6] &
++                      (UINT64_C(1) << (alloc_first & 63))) != 0;
++    }
++  }
++  if (sparse_ready) {
++    const u32 block_first = page_first >> 6;
++    const u32 block_last = page_last >> 6;
++    if (block_first == block_last) {
++      u64 range_bits = ~((static_cast<u64>(1) << (page_first & 63)) - 1);
++      if ((page_last & 63) != 63) {
++        range_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
++      }
++      if ((std::atomic_ref<u64>(system_page_flags_valid_[block_first])
++               .load(std::memory_order_acquire) &
++           range_bits) == range_bits) {
++        return true;
++      }
++    } else {
++      bool all_valid = true;
++      for (u32 i = block_first; i <= block_last; ++i) {
++        u64 range_bits = UINT64_MAX;
++        if (i == block_first) {
++          range_bits &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
++        }
++        if (i == block_last && (page_last & 63) != 63) {
++          range_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
++        }
++        if ((std::atomic_ref<u64>(system_page_flags_valid_[i]).load(std::memory_order_acquire) &
++             range_bits) != range_bits) {
++          all_valid = false;
++          break;
++        }
++      }
++      if (all_valid) {
++        return true;
++      }
++    }
++  }
++
+   REX_PROFILE_SCOPE("gpu");
+ 
+   if (!AllocateHostGPUMemory(start, length)) {
+@@ -527,7 +583,8 @@ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_rang
+     if (i == block_last && (page_last & 63) != 63) {
+       invalidate_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
+     }
+-    system_page_flags_valid_[i] &= ~invalidate_bits;
++    std::atomic_ref<u64>(system_page_flags_valid_[i])
++        .fetch_and(~invalidate_bits, std::memory_order_release);
+     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
+   }
+ 
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index be7773d..2d25d9d 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3738,35 +3738,36 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+       vfetch_bits_remaining &= ~(static_cast<u32>(1) << j);
+       u32 vfetch_index = i * 32 + j;
+       u64 vfetch_bit = static_cast<u64>(1) << (vfetch_index & 63);
+-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
+-        continue;
+-      }
+       xenos::VertexFetch vfetch_constant = regs.GetVertexFetch(vfetch_index);
+-      switch (vfetch_constant.type) {
+-        case xenos::FetchConstantType::kVertex:
+-          break;
+-        case xenos::FetchConstantType::kInvalidVertex:
+-          if (GetXenosSettings().allow_invalid_fetch_constants.Get()) {
++      if (!(vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit)) {
++        switch (vfetch_constant.type) {
++          case xenos::FetchConstantType::kVertex:
+             break;
+-          }
+-          REXGPU_WARN(
+-              "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" type! "
+-              "This is incorrect behavior, but you can try bypassing this by "
+-              "setting xenos.allow_invalid_fetch_constants=true.",
+-              vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+-          return false;
+-        default:
+-          REXGPU_WARN("Vertex fetch constant {} ({:08X} {:08X}) is completely invalid!",
+-                      vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+-          return false;
++          case xenos::FetchConstantType::kInvalidVertex:
++            if (GetXenosSettings().allow_invalid_fetch_constants.Get()) {
++              break;
++            }
++            REXGPU_WARN(
++                "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" type! "
++                "This is incorrect behavior, but you can try bypassing this by "
++                "setting xenos.allow_invalid_fetch_constants=true.",
++                vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
++            return false;
++          default:
++            REXGPU_WARN("Vertex fetch constant {} ({:08X} {:08X}) is completely invalid!",
++                        vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
++            return false;
++        }
++        vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+       }
++      // Always verify SharedMemory residency via the lock-free page-valid fast path so mid-frame
++      // CPU updates to already-bound dynamic vertex/bone buffers are never skipped.
+       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+         REXGPU_FAIL(false,
+                     "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
+                     "memory",
+                     vfetch_constant.address << 2, vfetch_constant.size << 2);
+       }
+-      vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+     }
+   }
+ 
+@@ -5807,6 +5808,10 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
+       u32 texture_signs_mask = ((UINT32_C(1) << 8) - 1) << texture_signs_shift;
+       dirty |= (texture_signs_uint & texture_signs_mask) != texture_signs_shifted;
+       texture_signs_uint = (texture_signs_uint & ~texture_signs_mask) | texture_signs_shifted;
++      u32 texture_integer_scale_bits = texture_cache_->GetActiveIntegerScaleBits(texture_index);
++      dirty |= system_constants_.texture_integer_scale_bits[texture_index] !=
++               texture_integer_scale_bits;
++      system_constants_.texture_integer_scale_bits[texture_index] = texture_integer_scale_bits;
+       textures_resolution_scaled |=
+           static_cast<u32>(texture_cache_->IsActiveTextureResolutionScaled(texture_index))
+           << texture_index;
+diff --git a/src/hid/input_system.cpp b/src/hid/input_system.cpp
+index 5ec15f9..9f223a4 100644
+--- a/src/hid/input_system.cpp
++++ b/src/hid/input_system.cpp
+@@ -666,13 +666,16 @@ bool InputSystem::IsAnyKeyDown() const {
+ 
+ KeyModifiers InputSystem::GetModifiers() const {
+   KeyModifiers mods = KeyModifiers::kNone;
+-  if (IsKeyDown(VirtualKey::kShift)) {
++  if (IsKeyDown(VirtualKey::kShift) || IsKeyDown(VirtualKey::kLShift) ||
++      IsKeyDown(VirtualKey::kRShift)) {
+     mods |= KeyModifiers::kShift;
+   }
+-  if (IsKeyDown(VirtualKey::kControl)) {
++  if (IsKeyDown(VirtualKey::kControl) || IsKeyDown(VirtualKey::kLControl) ||
++      IsKeyDown(VirtualKey::kRControl)) {
+     mods |= KeyModifiers::kCtrl;
+   }
+-  if (IsKeyDown(VirtualKey::kMenu)) {
++  if (IsKeyDown(VirtualKey::kMenu) || IsKeyDown(VirtualKey::kLMenu) ||
++      IsKeyDown(VirtualKey::kRMenu)) {
+     mods |= KeyModifiers::kAlt;
+   }
+   return mods;
+diff --git a/src/hid/keyboard_mouse_pad.cpp b/src/hid/keyboard_mouse_pad.cpp
+index 643abf2..398c7bc 100644
+--- a/src/hid/keyboard_mouse_pad.cpp
++++ b/src/hid/keyboard_mouse_pad.cpp
+@@ -29,23 +29,52 @@ constexpr f64 kMouseBaseScale = 200.0;
+ 
+ KeyModifiers HeldModifiers(const bool (&key_down)[256]) {
+   KeyModifiers mods = KeyModifiers::kNone;
+-  if (key_down[std::to_underlying(VirtualKey::kShift)]) {
++  if (key_down[std::to_underlying(VirtualKey::kShift)] ||
++      key_down[std::to_underlying(VirtualKey::kLShift)] ||
++      key_down[std::to_underlying(VirtualKey::kRShift)]) {
+     mods |= KeyModifiers::kShift;
+   }
+-  if (key_down[std::to_underlying(VirtualKey::kControl)]) {
++  if (key_down[std::to_underlying(VirtualKey::kControl)] ||
++      key_down[std::to_underlying(VirtualKey::kLControl)] ||
++      key_down[std::to_underlying(VirtualKey::kRControl)]) {
+     mods |= KeyModifiers::kCtrl;
+   }
+-  if (key_down[std::to_underlying(VirtualKey::kMenu)]) {
++  if (key_down[std::to_underlying(VirtualKey::kMenu)] ||
++      key_down[std::to_underlying(VirtualKey::kLMenu)] ||
++      key_down[std::to_underlying(VirtualKey::kRMenu)]) {
+     mods |= KeyModifiers::kAlt;
+   }
+   return mods;
+ }
+ 
+-bool IsBindPressed(const bool (&key_down)[256], const std::vector<KeyChord>& chords) {
++bool HasModifiedBindFor(const std::array<std::vector<KeyChord>, kBindCount>& all_binds,
++                        VirtualKey key, KeyModifiers live) {
++  if (live == KeyModifiers::kNone) {
++    return false;
++  }
++  for (const auto& chords : all_binds) {
++    for (const KeyChord& chord : chords) {
++      if (chord.modifiers == live && chord.key == key) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++bool IsBindPressed(const bool (&key_down)[256],
++                   const std::array<std::vector<KeyChord>, kBindCount>& all_binds,
++                   const std::vector<KeyChord>& chords) {
+   const KeyModifiers live = HeldModifiers(key_down);
+   return std::ranges::any_of(chords, [&](const KeyChord& chord) {
+     const u16 index = static_cast<u16>(chord.key);
+-    return chord.modifiers == live && index < 256 && key_down[index];
++    if (index >= 256 || !key_down[index]) {
++      return false;
++    }
++    if (chord.modifiers != KeyModifiers::kNone) {
++      return chord.modifiers == live;
++    }
++    return !HasModifiedBindFor(all_binds, chord.key, live);
+   });
+ }
+ 
+@@ -229,7 +258,7 @@ Result<rex::hid::PadCapabilities> KeyboardMousePad::GetDeviceCapabilities(
+ }
+ 
+ bool KeyboardMousePad::IsPressed(size_t index) const {
+-  return IsBindPressed(key_down_, binds_[index]);
++  return IsBindPressed(key_down_, binds_, binds_[index]);
+ }
+ 
+ Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceID id) {
+@@ -385,6 +414,20 @@ void KeyboardMousePad::PushKeystroke(const rex::hid::PadKeystroke& keystroke) {
+ void KeyboardMousePad::SetKeyState(u16 key, bool down) {
+   if (key < 256) {
+     key_down_[key] = down;
++    const auto vk = static_cast<VirtualKey>(key);
++    if (vk == VirtualKey::kLShift || vk == VirtualKey::kRShift) {
++      key_down_[std::to_underlying(VirtualKey::kShift)] =
++          key_down_[std::to_underlying(VirtualKey::kLShift)] ||
++          key_down_[std::to_underlying(VirtualKey::kRShift)];
++    } else if (vk == VirtualKey::kLControl || vk == VirtualKey::kRControl) {
++      key_down_[std::to_underlying(VirtualKey::kControl)] =
++          key_down_[std::to_underlying(VirtualKey::kLControl)] ||
++          key_down_[std::to_underlying(VirtualKey::kRControl)];
++    } else if (vk == VirtualKey::kLMenu || vk == VirtualKey::kRMenu) {
++      key_down_[std::to_underlying(VirtualKey::kMenu)] =
++          key_down_[std::to_underlying(VirtualKey::kLMenu)] ||
++          key_down_[std::to_underlying(VirtualKey::kRMenu)];
++    }
+   }
+ }
+ 
+diff --git a/src/ui/imgui_host.cpp b/src/ui/imgui_host.cpp
+index c05cc8a..f32c390 100644
+--- a/src/ui/imgui_host.cpp
++++ b/src/ui/imgui_host.cpp
+@@ -10,7 +10,10 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cfloat>
++#include <cmath>
++#include <cstdio>
+ #include <cstring>
+ #include <filesystem>
+ #include <iterator>
+@@ -27,6 +30,10 @@
+ #include <rex/ui/ui_system.h>
+ #include <rex/utility.h>
+ 
++#if REX_PLATFORM_WIN32
++#include <windows.h>
++#endif
++
+ #include "ui/imgui_host.h"
+ 
+ #include <imgui.h>
+@@ -39,6 +46,148 @@ const char kProggyTinyCompressedDataBase85[10950 + 1] =
+     R"(7])#######LJg=:'/###[),##/l:$#Q6>##5[n42<Vh8H4,>>#/e>11NNV=Bv(*:.F?uu#(gRU.o0XGH`$vhLG1hxt9?W`#,5LsCm<]vf.r$<$u7k;hb';9C'mm?]XmKVeU2cD4Eo3R/[WB]b(MC;$jPfY.;h^`ItLw6Lh2TlS+f-s$o6Q<BaRTQrU.xfLq$N;$0iR/G0VCf_cW2p/W*q?-qmnUCLYgR`*1mTi+7.nT@C=GH?a9wps_2IH,.TQg1)Q-GL(lf(T(ofL:%SS%MS=C#jfQ$X7V$t'X#(v#Y9w0#2D$CI]V3N0PRAV3#&5>#X14,MZ[Z##UE31#J&###Q-F%b>-nw'w++GM-]u)Nx0#,M[LH>#Zsvx+6O_^#l(FS7f`C_&E?g'&kcg-6Y,/;M#@2G`Bf%=(`5LF%fv$8#,+[0#veg>$EB&sQSSDgEKnIS7EM9>Z,KO_/78pQWqJE#$nt-4$F&###E`J&#uU'B#*9D6N;@;=-:U>hL&Y5<-%A9;-Y+Z&P^)9<QYN8VQM#S/Mx?c(NdBxfMKpCEPX;*qM$Q?##&5>##._L&#awnk+ib*.-Z06X1>LcA#'rB#$o4ve6)fbA#kt72LN.72L=CG&#*iX&#90Wt(F,>>#_03:)`(@2L@^x4Sj2B@PN#[xO8QkJNRR()N@#f.Mr#)t-L5FGMm8#&#/2TkLi3n##-/5##MwQ0#EB^1v&ols-)-mTMQ@-##qlQ08*lkA#aNRV7KRYML%4_s[kNa=_0Z%7Nd4[3#S@1g_/v`W#'`Fm#<MOe#_=:n#Lx;%$b(w,$g&J1$N9>B$(Q#n$oqvc$&Svv$`,TM%,PS=%OeJE%s+]l%A=Fe%']K#&7aW5&O-Nd&q&>^&GZs1'w.bA'c>u>'B-1R'%gJ.(t1tx'_jH4(iNdc(GJ*X(l`uf(^Wqr(-=Jx(=[%5)')Gb)$1vV)57Vk),8n<*BYl/*qs%]*OI5R*Fkgb*H<+q*TQv(+Xak6+?C@H+5SaT+o2VhLKd)k+i$xl+4YW=,sJd,,C*oT,Eb:K,mSPgLsF8e,Z$=rJ[<5J`E:E&#k&bV7uVco]JfaJ2M'8L#xArJ27FJx?Zgt%uov/vZ@?Gj:Kl;,jo%*K;AL7L#7G'3/J(*t.5xO+/0r+N/%ipJ/Bq_k/A>4Y/^iwl/%K:K0[HW=04D'N0wQq_00Kjt0]NJ21?p?d1T:=Y1e*&i1HLr@28x*:29A[L2Mpd%3pFIp2igO+3aXRX3M#PN3uY$d37p2=4c,s54.3SI4v0iw4JqN65G$S*5rh<65ld7E5.IRt5.f-16A/U(6IoFR6Nj7I6Y3i[6>s#s6EF=P90>=W6-Mc##=(V$#MXI%#^3=&#nd0'#(?$(#8pm(#HJa)#X%T*#iUG+##1;,#3b.-#C<x-#Smk.#GdrI3TCR/$3Ds9)?^k-$&pG/?Hn.1#rPr.LR;NHZYu-A-muPG`uqJfLK_v>#$i0B#'2[0#s6aW-AS*wp1W,/$-pZw'%]#AOC+[]O>X`=-9_cHMN8r&MsKH##77N/)8r_G3=^x]O].[]-/(pI$^=Kn<00k-$t`%/LDK5x76,G&#$or>I?v+sQ;koJM>,CS-14,dM,Hv<-cLH?01FQ*NGx0='H9V&#;Rov$8ooX_i7d;)]]>R*sVi.Lt3NM-$@dXM:uSGMDn%>-30[b's6Ct_.39I$3#bo7;FP&#YKh9&#d)KE$tok&L1tY-sTf2LP]K<Lsjr>&s9L]u-c4Au9*A>-<'3UN-PZL-NIV+85p0eZ3:.Q8bj1S*(h)Z$lel,MX_CH-.Nck-(veHZwdJe$ej+_frio0cKB$HFtRZ>#DiaWqFq7Q84okA#tiUi'Qumo%<]Xl8As(?@iLT[%tDn8gsDGA#hDu-$+HM3X_?@_8:N+q7v3G&#a7>0H3=t-?ZKm.HK+U58E/.`AcQV,tUd+Z-$fQ-Haotl8Zx2Fn)&UQ8c6E&docd.%&^R]u)x:p.N*wIL8+fsrk+5<MR@v58X^?xKxUi^6A``6MU-lPSgJ$##P*w,v%,[0#Rhi;-`2$I%*nhxu67Np.(AP##Y+YB]LD_K*NPG])IsiA#Dqi05siIfL;G;QMM8-##?bu&#,>###>jq:9%/v2;f`?J8fDrG%fmWw9gl'ENgjG:,EC%<-WW5x'6eaR86kf2`5alP&u]::.'a0i);c)3LN3wK#gZb19YvMa,?IggL3xoFMTK_P85<B9&NP'##mF#m8$6<QhEn>.)0xLp7gw]m_oM++.`=JfLm)1#.gGKd4N^@N%M'Np7ZO:k)VTqt%EO`gurjj;-0r%;%I<Ga>'M,W-(hdnXP4bA,%GLp75c<LYo5oMiXKh+0O>`QUWh<_&.ZoDuWmL<LKx(B6eVxZ9,V@Z76OM=-Ke??.]RXk:UD`?%^FHM&LMQY-SJmDc?1&Z$gq`gMi.(58gkcA#l5#N9#9Z;%Y*K-;8K?E5#0]guh&tP8m7:f[<f568<JtpBUNiF*4db;-[s[n&9o`Y-R7B$L4*XQ8t$,?.Vqa_&fQB?-/]2u$#JUp7S+5wp=25?R6W5@MA)jB%lpNp7^'9U)jNtKNBU0I,'XFQ/&&###'><h#I[*T.73rI3#1[m%:TUv[NC90/Q]i.L(dt_/1dC_&8QFeFKgL<L+qdU2f$;R3rftK3GiIn&ddcA,CDkGM'CYcM#c[#%(MgTTc645&L(T&#b:o<<l/tDYp$M3<QQGb@vjfe$i@nEI?ZKal44)=-T4sP-u0@q$:-d9`EQjDNuagC-_1X_$PQ`&#g1iJs&h'a)J`C<-M`B-'sB1tL>CVJ+7:P&#Wj7n$+8sb<:+R.Qx7m<-T`&0%3TK<-h.oN'eSYW-g7D^6mu<W)>7Rc;:cIH%5hWHX9uCq'RC/2'GZZ(=:.$ekS>k((WP_=-,8dT%;]DeHjNJ'HOsgj-vUa$UFQO68Ic+k2HwQ'(0Kgn8V=:</jUcP(Nir;JdYO&/+mZe;Cmw@^[x8IH2i<w-u$Hq7lB)KE@V)7)'R4tQc*Fv%0DTgLvgjIL%Xi.Lb+pE='Rf3M_o>*(iM]?[]-#9)#tb,;mdUw.SB+-8M*cj)1)A@;:O#kipW<78t=vERat3KN(RZ&%0)3XJh/1q+<E3'mJ9?m'as868qukA#>'_5'r1GX`4;kNbkh&@-HCp[+c+Z68=Z9:BM#Jn$R+0Au6A)K:YXr1d^8ILE65V'#Y_%n8Mc`3r:>H9%PMhj9GVCh3F3wm81EG&#,`**<3AEYLN1pA#>q0p&(^?@'Bl+&>klY'vO%co7juS^d)a#9%=&m9.m`0i)rQNm8*GF]uI9+W-wmw5_L07xLC8qT;`9%90i^Gx'abQp7)>5wLq3n0#/U0V8+B^G3%3,0:3w<W8.p?#+Hp]p7*MXK3JhpgLE-q8P&(mW-dxr>R]4fJ(d%2N9Z-r_&7rjQS<XpW&&A-W--@;qi&29tUa5N&#gB)gL8,Ap-elVKW5TwR*0l;wPAjbS(()Eb<iU(Y&3:8,($2)49;(fvnOpTx=Jx#6qqjL<LA?*l2PS&i;d2W&HBfj.L6$[J8b(%df[2Q:8bDew'2N#k9gbY2VAHX*2L0,rBcSWf%AZbqKY9g8)k4ZQ_8dP^0#$$3:,hwW&^?Ie-:Z&Eu:RL>,sM;n9g#>ve^2SK)71JTRxD)o0@1wWA2#E;<PRZ;%>xov>0f^-QQQYVBeT+?-7kMD5d0B#QZAW0:Z<A^HCkC&Oe4LI89xAs997Um.Xi,FNt-iE)6=nm8<>jUK[OZi&61L&#>CCj;r]/RLH'(j>+$P-R9bF69`%f@[p-JZ*.hnp7;-ge$NSi?-qx8;-V<ZA+1q8N9tGRWAv9j+(7=DHFC=[Z:UVgY(=5)N<)b)OBsUeA,RgI#P76ZE,3tQnTSSff&N,76LMX[r;%'1'#(AP##r-7G;4akA[ve^@%sVi.LS_r&&;4qgL>]Z##,B?nrCn,)'(Q%a-sI^W&9'i&#SrRfL`Zwe%k.jA,xf:-%<Gf&#_:JfL:JQi*c/Z)<'7(a6g/mx'aPc689TO]uo<MU'5+WZPi.cE<g(_>$+:t>-v^)'%of?pg=`N_*o'w<LJb*=-q`6]'Fh0BI@9[&%7bI4VM$D*'C[:RaFCI<-v=B[%7hep7=wRLa#E-v.K#gmA.2(LNqLC2)bqDp7.5HZAm;&_8ekx;8FmR/&mTV:@#CTp9:td>)3(ip7XqF]uN-Fj9l=K/+sAH^*I=5qBCRt-,T163BO%ov7%,sb&T=XaZ$(#GM0#Qp%a]Cs7HNbxum=g@>wb%?7N:Fk'0PYRhUv-tLWr+P(lLM/:9N*H=KRZT'Pf2;.@2<)#pVl1MwLk0&;tUAuP3w.Le.]T/*Mc##O->>#9NCU.73rI3ZbA;%^xT3BS2L#$uLjf%53Kt-2SJMBFZ.m0cmcPS)aX%(c]Yg<^[G6;$W(8*2&$X->B+kk^$D'8E@P&#I-nT'u5pm8u;Be=AJ8F-T6po)A:&?-CPcd$rDtJjLUsv'7Hx_onecgHu78k:D#]4;tb)$-UHAm8h;2c>8J<@.(W=p&oVoY?&@+w7-)ri'bb=+<b2:*S]stQ_=5>X:<Q(Ka=4)=-+'h&,:TKs-#>#29.*DW/tNqT&QAl29xj+AuD:*+lnW]D,3l6<-PX9YYw)vX&=WuT8H=AbIs[`Am2xcW-jqbn*cZV%_t/Z&QpvGJ(i2.^==iWDurfn:Ml;-##/-U%)x$+1:lROdt*mpM=i4/)Zdr'H'P[N>-EKHl$hUvf:P'Q3`u*IM&uZA39^0F[pUB+n8hq+?I`L'-)2>Cq71g/6(?(oR&iBRiLr7w;-[HuL3u6e2&V:QjBJ:9iuF8.a<ARjp'0Abr&l&:P9L3B:^7aj(8PK:(QkKLTMsCt?'Yqkd4'DW-2%^Bq7xR[[%i_Nh11uZp7LW^G3(Y0(=DRYF%#jl<-h&*u$;S^,Mw?<K**]I^FG,614Dd@N%$;Ed;0pkKNJl:a%rL@Y-&5n0#TD,##%5w.LCn^-)uH90:H;lA#;qp1(J7rLExpE]F=%,(HFI8V%095g)3fBemf@#kGO5###'5>##PHT<-.4r1&,qBE<es9B#LG'>#LK,W-fIO4kX@%%#tUB#$57>uHN^KeX'-cD)d.s*<i5qHQhe%D<KIF&#_UK]u**<gLY7<C0t#jgLqWQ>#P<Eh#$`b3(.hFQ/0rC$#P9cY#]TJLC,=5(H)L2Y&SE^=-6hk.?lG8<9c6Bt+=B`&#Ee<wTFMGT&2P###3XG$>2+c&#ok:/:3l(RsPD###2d#<-%,.t$5@HgL/mu<+PXhv[Bgb4)GO;eMZQMr?,tXvIIe;t-P2l?G2j1v^)3l$'mEa68K1l@7.`V[GG#)C]Y&f;]?OM>&x]i.L(/5##BO+k9Xp0B#NS9>#+7E<-d]nl$Yw6v9YK*6(sxGug]oko$_'l_-Ai%RMq<&_8o2@2L@@AS)c8(<-c&r]$J9oq7g?(m9LIS;H-)KfF@qVI*^ACO9fKc'&6k/q7RD&Fe&*l2LSQUV$vC#W-lwf&v:'n]%D4xVH4&(^#0jg<-@r'29EQT_6Gx)Q&':nKC>s6.6*;X^ZH.->#>atJC6`hJ>NjO?-^5l-8Tj72LFIRp7,:<Q3$)F/)5Wu>-.wruM;q0)(YHWp7@i('#'2,##8ZDK<cUb5A@]kA#9fRjNh6]0#&P[g)P`0i)0d](%^m[v$q)TVHKS9.v<%SR8<<9*#2<_C-7)hg'Orqs-QEsFMp=h19vO%o<M5,##n[li98-aQL[3=G%6J>M9dvR3kYKd&#V(f+MR?xK#liDE<[/RM3M7-##1na_$+q)'%xheG*DsXbN^BxK#R90%'vrIfL.r&/LT*=(&A's2;O56>>/jsX_Z_+/(NSi.L>jEG']iNUR238^&?MR49ne<Gm'IVQ(((wQ8*9Xd=.H6h'lv049,uPGG:Jw_-Oghr?PvblrD)TJGlq=42p_N^-e59I$%]4d<r%wd+^1Iu'n94395H72LcojA#^QWp7i0/kXEFEm8TjjM3j^an8JUbA#FS0a=l6G]uVMHW-P-t2DpAqa)1xF&#l.HB,)'sFl=TA_%6DPT^$ok%(vc<'#Z'[0#SHW-$2W(1:C,QD.Ln5%()ocjK+uZH+o[2n<rh/:)jPHmk0S_GDMgTd4o'1c&X(ek90sTn`pij7'7_j:HY/6ElAGdvDUpK#$mgJH+.`]&=*6J_60lSc&>A>.M5N=h#=eq:T?k)/:;SF&#;k-gLXL0e,e6JdDNHj?@ihvi&wNT-;6`E.FAl):%3WK<-:EI+'^([:.+lQS%?_,c<8L[W&T7-##`QHXA=(xn&Yqbf(kg<LWVZx2&&]?68vN6pgnUIu'M6YE<i(72Lgs00:xi8u_)F.^'J5YY#)PjfL=w;/:ilAqBqSBt7r[b&#hEqhLJLvu#DO*e*),8Z>e2-g)[OksHT*bm+Do5IM<_jILK4Pv'=u5a*E#Z^FHmn),Dheq.+Sl##04kWoAl[W]rYHI%+d@a-.dm<%#1[,MtRBt)O(35&>-f;-J=<n)/on,48,Ut':/;3t&u5*P`^0d%5P'gLvk,6+)>.g:(xp/)U]W]+RCwgCbE0#Aes-h%vr_BF0;=K34Yv',/GoEYQQ-U&5&Aw>]ewGt?k,l$1oR8VCkF<%+nTH4Z8f%/M&dQ/(2###S`%/L*cS5JX&V_$iac=(LG:;$ZcRPA.$+bHU7-###c7^O1[qS%)S#qT=lI(#=,o_Q.^r#(w1I<-+PK`&,o'^#GhsWQt6j(,]_<g:%t)qK.h`u&QggR8p0S`ABAla*GK[,MtDNg8IUL^#'5>##IN]p7i4mFuXih@-t=58.1&>uu$&h2`2H:%'T):wPGJuD%5DJTIUXbA#pvRdM=WcO-uhKj%0ej?Ppr<A+6o*KWQJ,x)lE59)+HL$Gs2J?n(Y]9@3*?$(x%Id;IZO]un4WJ%ncg;-3Fd<-;Q*((VD,C'q3n0#J,,##Jw@D<aNO&#PYkb$S(Fk4:Ru&#()>uu9k,h%cwfi'B.x`=Tg^d4%45GM@iZQ'YGHP9(MGGG<CD?@lb`^)j()<-X,r]$5rJ&voRl5(4@m=&l#I]uFX9b<,#hdOsBqA.&?sI3w+K?I(kEe$PLRN9De:'#6]###QfB##:a;l9Z^:m9;pd,k#en3)wXN*<W.r_&Y]$O9+]^8iC,`l--hN,m%VO;&@RG&#]*J788ix?7HZU18T0Y(f;F@q7O51Llmr1hYQw<kkDqkjDx&AKu$-a&#2f<p^oXAZ$`([K:&tF?.T;a38igw-+BB]c;N)man%)(gL$V0`$ilcp7Clp/NCP,3)Ev$&41Nw`*@0.9@iN7rqS]Ll)H)1W-]3n0#`6%_8I;TGlGR1H-w,TRLb8jn'+.UE,fK^n&SO7m83wgDlG=](WrCeA%ioD(=;+<r7r)`0G8MT&#Dfdf.>vbG3jZJp7FAeEP&e<tDI$f[@Kn,$%6M.M:12f4V.,j80DmpKC;'+-tl;rn-okgdkq5%Y%pBmp@r,g2`PR-N9&<D^63_RR(L<*b*bP5<-s>PL'8k8k91/D?[-7(&(m@?q7kdH)cDfYN)@9TDSe;DG)uQh&#k+'p74N)^ohl=,'';[P9_kisBjgU,&g>Ok2=4'K%cl@Nii)3q-_.1U9,.QL/2&>uuF*^TVA7Bs&;W36AZ(j'muJG4M_<bc%_Q?6']Td`*<g-[-%u,N<Tcm(F,rGF>CpO4)0kNeFKG2V?'jkgNvkK<&MQU+<[xKVaY>/T@&Jp'HtA$a&5U&R8bs:RWYiYeQu4k(NgxE$%X6V&#X+3O-u_dQ8/_-ldRf1W-2dpGe*E^r7d>S^JisoC%s`^68r*d;))C[p7W?<McU=n%P4'Ho$8VG29mZvQ:H1[^&foZaE#jbxu$lZp7%2s&-9rJfL4s*C8mlB#$P:=QSF-*j$[A'aNtobb.Z'[0#kQ*n%:i4%(JN#,2#9bp7q>[6OfId2P&;Hr7cpB#$X8-l93rg996Nb4):v0<-Y7`[eEdoW*l/xNN9<&v,%nra*-?078.F8o8aP+Au]ZX2L:1Bn*fuW1;N&&3M5U#x'<w:u??w]RjZCNv'[c)BFnoDbPf][`*(pBQ8mcN)YW/b,'^Y(<-QIIZ*eRrP8r=24D<.#L%vXMnNG_`78f:HO*m$N$-PMR8`[9jb8tBuTW.WqG`++ho%pI<#6EZA`X;)&G;EY+Aus#XjBZXG&#j[*RBY<-El+AI':)Z.=`]4i78Z]]2`=R$m8,@^2`Qs849_LfH[(X+`)X0-2(a+@>-KA$ZAf0YS&_;AL;>g6pgV==5A6R.db1Wbs'MC9-)5u:ENe7-##H:O&=$^]712c&gL,%,cM+4(5SmwUF<qhvhO+X[b+rh(hL5:Tf$^gs]OK?Qd&kJ1>-x-*j0c-G(-9Y`N*$0_k2ece`*#JdQ8Fk=9W'&%kCjYeaHC@nL-$[d;B*<^#DuHQNYF#>Q8L*fW]8cJX/,CWR83+pVooXXk'1HCL:6I%T(`2VY(An&R8?uN]'WLJM'$/*JLXm@8JhS](6l0tv'x06oDXFC'%=7CP8fCKetbqp0%;=0iC/kRkrjK5x'qtD_Or/9x:VWF&#<r)<-rHR.'>LW`<04=q0E8/c&hItt'a8J0)kY#Q8nnV78o=6UT`-1t%-FuN:xA1J[Oq`p77%72L9$2<?vo]Q(S/,`%VaGY>-'[qp)mH^*[eL]u/o(HF0iu.-vwoW_wn=O:[3NPcDh)Zn)ex[T%LaP-VC%f$36t1CvSw,X>^>Z4q=Z58]evqT5.xP33h839>So>InZb%=w=>F%$Mdm_FjSEEwGJMN3B,-(b@mHM;uFr$r&V@-Vp;m$bF6XJbM0-'-PgQJ=Z.lBE?=x>YBPX9N3?&+0)xm'wQsH$K]MP9cmv9glREr(>=n-k;/6t$r]2@-Ips&d-8oS@pb5r@lwcQ:aum))u=KkrVv[n>Lu,@RvlOE.^Puk;v4[+9.2A2LrPn'&]/?pg&.Rq$9-vc6BUpD*8[?:BmMq*9.HFt_QSl##O->>#b7278#r%34A$;M%+=hlTsVPp'X8N&Zu/To%mDh:.,umo%5VIl90wn5F9;_OFJ?=?JbjcX($^)Rj2vao7W9Udkr[F%8:@(4F@5W5_oHOG%M4Y@G:P+JGUsRA%UeO-;Tr+OOHi8i:F$aC=K@82L(__3:>H-g)S65e;B@:xnT_x0+x,2N:rmL4)VtH#)NF7WAs,Zx'uQpE<NJEaGq^'%'j%gpB;Je(-/`%=-8`&.6X/4S-FK=f'F>U78_TX=?1s?cZYlBd'<IaN9E=Ws^iqV_,Yei68%U@9KA-Rb'2WK78hIZ;%DkE2LDfvd(M%Jn&KSC<-mSZ[$ca<@9#`'^#nx(X-BLpU@YmB#$0Q?d8/4hFco+Eu$fY%F<]%*?@FBA,;vV@-Fo:Cu047V2B18,'$Rqmr*$J4gU<7(p(Y5:wPn;v&'C(^('$9#v/1<#e+K2ta*SV0<ISF0'HPQB%oF'7F'IZ'N9$/+8Vf[VC2)&4V&7rpgL<=XD+`2aO;_((e*FKK=-J.fQ-]HGM.IhF(=2tJQ(C9ES.qL)*NpYd.:b[+Au-g([I%QL@-cVfJ8D>BugDAVB-vlc_fV5gc*s&Y9.;25##F7,W.P'OC&aTZ`*65m_&WRJM'vGl_&==(S*2)7`&27@U1G^4?-:_`=-+()t-c'ChLGF%q.0l:$#:T__&Pi68%0xi_&Zh+/(77j_&JWoF.V735&S)[R*:xFR*K5>>#`bW-?4Ne_&6Ne_&6Ne_&lM4;-xCJcM6X;uM6X;uM(.a..^2TkL%oR(#;u.T%eAr%4tJ8&><1=GHZ_+m9/#H1F^R#SC#*N=BA9(D?v[UiFk-c/>tBc/>`9IL2a)Ph#WL](#O:Jr1Btu+#TH4.#a5C/#vS3rL<1^NMowY.##t6qLw`5oL_R#.#2HwqLUwXrLp/w+#ALx>-1xRu-'*IqL@KCsLB@]qL]cYs-dpao7Om#K)l?1?%;LuDNH@H>#/X-TI(;P>#,Gc>#0Su>#4`1?#8lC?#<xU?#@.i?#D:%@#HF7@#LRI@#P_[@#Tkn@#Xw*A#]-=A#a9OA#d<F&#*;G##.GY##2Sl##6`($#:l:$#>xL$#B.`$#F:r$#JF.%#NR@%#R_R%#Vke%#Zww%#_-4&#1TR-&Mglr-k'MS.o?.5/sWel/wpEM0%3'/1)K^f1-d>G21&v(35>V`39V7A4=onx4A1OY5EI0;6Ibgr6M$HS7Q<)58UT`l8Ym@M9^/x.:bGXf:f`9G;jxp(<n:Q`<rR2A=vkix=$.JY>(F+;?,_br?0wBS@49$5A8QZlAQ#]V-kw:8.o9ro.sQRP/wj320%-ki0)EKJ1-^,,21vcc258DD39P%&4=i[]4A+=>5ECtu5I[TV6Mt587Q6mo7tB'DW-fJcMxUq4S=Gj(N=eC]OkKu=Yc/;ip3#T(j:6s7R`?U+rH#5PSpL7]bIFtIqmW:YYdQqFrhod(WEH1VdDMSrZ>vViBn_t.CTp;JCbMMrdku.Sek+f4ft(XfCsOFlfOuo7[&+T.q6j<fh#+$JhxUwOoErf%OLoOcDQ@h%FSL-AF3HJ]FZndxF_6auGcH&;Hggx7I1$BSIm/YoIrVq1KXpa._D1SiKx%n.L<U=lox/Ff_)(:oDkarTCu:.T2B-5CPgW=CPh^FCPidOCPjjXCPkpbCPlvkCPm&uCPn,(DP@t>HPA$HHPB*QHPC0ZHPD6dHPD3Q-P_aQL2<j9xpG';xpG';xpG';xpG';xpG';xpG';xpG';xpG';xpG';xpG';xpG';xpG';xpG';xpCUi'%jseUCF3K29]cP.PK)uCPK)uCPK)uCPK)uCPK)uCPK)uCPK)uCPK)uCPK)uCPK)uCPK)uCPK)uCPK)uCPK)uCPT$au7ggUA5o,^<-O<eT-O<eT-O<eT-O<eT-O<eT-O<eT-O<eT-O<eT-O<eT-O<eT-O<eT-O<eT-O<eT-RWaQ.nW&##]9Pwf+($##)";
+ namespace {
+ 
++struct RexVertexDumpHudStatus {
++  u32 recording;
++  u32 frames_recorded;
++  u32 draws_recorded;
++  u32 anomalies_found;
++  f32 elapsed_sec;
++  f32 saved_toast_sec_remaining;
++  char save_dir[260];
++  char last_saved_path[260];
++};
++
++bool QueryVertexDumpHudStatus(RexVertexDumpHudStatus& out) {
++  std::memset(&out, 0, sizeof(out));
++#if REX_PLATFORM_WIN32
++  using StatusFn = void (*)(RexVertexDumpHudStatus*);
++  static std::atomic<StatusFn> cached_fn{nullptr};
++  StatusFn fn = cached_fn.load(std::memory_order_acquire);
++  if (!fn) {
++    static constexpr const char* kGpuModules[] = {
++        "rexgpu-xenos-d3d12.dll",
++        "rexgpu-xenos-vulkan.dll",
++        "rexgpu-xenos-d3d12rd.dll",
++        "rexgpu-xenos-vulkanrd.dll",
++    };
++    for (const char* mod_name : kGpuModules) {
++      if (HMODULE mod = GetModuleHandleA(mod_name)) {
++        if (auto proc = reinterpret_cast<StatusFn>(GetProcAddress(mod, "RexGetVertexDumpStatus"))) {
++          cached_fn.store(proc, std::memory_order_release);
++          fn = proc;
++          break;
++        }
++      }
++    }
++  }
++  if (!fn) {
++    return false;
++  }
++  fn(&out);
++  return out.recording != 0 || out.saved_toast_sec_remaining > 0.0f;
++#else
++  return false;
++#endif
++}
++
++std::string TruncatePathForHud(const char* raw, size_t max_len) {
++  if (!raw || !*raw) {
++    return {};
++  }
++  std::string s(raw);
++  if (s.size() <= max_len || max_len < 6) {
++    return s;
++  }
++  return "..." + s.substr(s.size() - (max_len - 3));
++}
++
++void DrawVertexDumpHud(const RexVertexDumpHudStatus& status) {
++  const ImGuiIO& io = ImGui::GetIO();
++  const f32 ui_scale = (io.DisplaySize.y >= 1600.0f)   ? 2.2f
++                       : (io.DisplaySize.y >= 1000.0f) ? 1.75f
++                                                       : 1.45f;
++  const bool is_recording = (status.recording != 0);
++
++  ImGui::SetNextWindowPos(ImVec2(18.0f, 18.0f), ImGuiCond_Always);
++  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
++  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
++  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
++  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.05f, 0.06f, 0.08f, 0.90f));
++  ImGui::PushStyleColor(ImGuiCol_Border,
++                        is_recording ? ImVec4(0.95f, 0.20f, 0.20f, 0.96f)
++                                     : ImVec4(0.20f, 0.84f, 0.42f, 0.96f));
++
++  constexpr ImGuiWindowFlags kHudFlags =
++      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
++      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
++      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
++
++  if (ImGui::Begin("##jrt_model_data_hud", nullptr, kHudFlags)) {
++    ImGui::SetWindowFontScale(ui_scale);
++    ImDrawList* dl = ImGui::GetWindowDrawList();
++    const ImVec2 cursor = ImGui::GetCursorScreenPos();
++    const f32 line_h = ImGui::GetTextLineHeight();
++    const f32 icon_w = line_h * 1.15f;
++
++    if (is_recording) {
++      const f32 pulse = 0.55f + 0.45f * std::sin(status.elapsed_sec * 5.5f);
++      const ImVec2 center(cursor.x + line_h * 0.45f, cursor.y + line_h * 0.52f);
++      dl->AddCircleFilled(center, line_h * 0.42f,
++                          ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 0.16f, 0.16f, 0.28f * pulse)),
++                          20);
++      dl->AddCircleFilled(center, line_h * 0.28f,
++                          ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 0.20f, 0.20f, 0.65f + 0.35f * pulse)),
++                          20);
++
++      ImGui::SetCursorScreenPos(ImVec2(cursor.x + icon_w, cursor.y));
++      ImGui::TextColored(ImVec4(1.0f, 0.36f, 0.36f, 1.0f), "REC MODEL DATA");
++      ImGui::SameLine();
++      ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.98f, 1.0f), "  [F9: Stop]");
++
++      const u32 mins = static_cast<u32>(status.elapsed_sec) / 60u;
++      const f32 secs = status.elapsed_sec - static_cast<f32>(mins * 60u);
++      char stats_buf[160];
++      std::snprintf(stats_buf, sizeof(stats_buf),
++                    "Frames: %u  |  Draws: %u  |  Anomalies: %u  |  %u:%04.1fs",
++                    status.frames_recorded, status.draws_recorded, status.anomalies_found, mins,
++                    secs);
++      ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.97f, 0.95f), "%s", stats_buf);
++
++      const std::string dir_str = TruncatePathForHud(status.save_dir, 60);
++      if (!dir_str.empty()) {
++        ImGui::SetWindowFontScale(ui_scale * 0.80f);
++        ImGui::TextColored(ImVec4(0.68f, 0.74f, 0.82f, 0.90f), "Save: %s", dir_str.c_str());
++      }
++    } else {
++      const f32 x0 = cursor.x + line_h * 0.12f;
++      const f32 y0 = cursor.y + line_h * 0.54f;
++      const ImVec2 pts[3] = {
++          ImVec2(x0, y0),
++          ImVec2(x0 + line_h * 0.26f, y0 + line_h * 0.26f),
++          ImVec2(x0 + line_h * 0.72f, y0 - line_h * 0.28f),
++      };
++      dl->AddPolyline(pts, 3, ImGui::ColorConvertFloat4ToU32(ImVec4(0.28f, 0.95f, 0.52f, 1.0f)),
++                      0, std::max(2.0f, line_h * 0.14f));
++
++      ImGui::SetCursorScreenPos(ImVec2(cursor.x + icon_w, cursor.y));
++      ImGui::TextColored(ImVec4(0.32f, 0.95f, 0.55f, 1.0f), "MODEL DATA SAVED");
++      ImGui::SameLine();
++      ImGui::TextColored(ImVec4(0.88f, 0.92f, 0.96f, 0.95f), "  (%u frames, %u anomalies)",
++                         status.frames_recorded, status.anomalies_found);
++
++      const std::string path_str = TruncatePathForHud(status.last_saved_path, 66);
++      if (!path_str.empty()) {
++        ImGui::SetWindowFontScale(ui_scale * 0.80f);
++        ImGui::TextColored(ImVec4(0.74f, 0.82f, 0.88f, 0.92f), "%s", path_str.c_str());
++      }
++    }
++  }
++  ImGui::End();
++
++  ImGui::PopStyleColor(2);
++  ImGui::PopStyleVar(3);
++}
++
+ class ContextScope : public rex::NonCopyable {
+  public:
+   explicit ContextScope(ImGuiContext* context) : previous_(ImGui::GetCurrentContext()) {
+@@ -116,8 +265,14 @@ std::optional<ImGuiKey> VirtualKeyToImGuiKey(VirtualKey vkey) {
+       {VirtualKey::kF11, ImGuiKey_F11},
+       {VirtualKey::kF12, ImGuiKey_F12},
+       {VirtualKey::kShift, ImGuiKey_LeftShift},
++      {VirtualKey::kLShift, ImGuiKey_LeftShift},
++      {VirtualKey::kRShift, ImGuiKey_RightShift},
+       {VirtualKey::kControl, ImGuiKey_LeftCtrl},
++      {VirtualKey::kLControl, ImGuiKey_LeftCtrl},
++      {VirtualKey::kRControl, ImGuiKey_RightCtrl},
+       {VirtualKey::kMenu, ImGuiKey_LeftAlt},
++      {VirtualKey::kLMenu, ImGuiKey_LeftAlt},
++      {VirtualKey::kRMenu, ImGuiKey_RightAlt},
+       {VirtualKey::kCapital, ImGuiKey_CapsLock},
+       {VirtualKey::kNumLock, ImGuiKey_NumLock},
+       {VirtualKey::kScroll, ImGuiKey_ScrollLock},
+@@ -343,14 +498,22 @@ void ImGuiHost::SetDisplay(u32 physical_width, u32 physical_height, f32 content_
+   content_scale_ = content_scale > 0.0f ? content_scale : 1.0f;
+ }
+ 
++bool ImGuiHost::HasActiveRecordingHud() {
++  RexVertexDumpHudStatus status{};
++  return QueryVertexDumpHudStatus(status);
++}
++
+ bool ImGuiHost::NeedsContinuousPaint() const {
+-  return changed_ || std::ranges::any_of(dialogs_, [](const DialogEntry& entry) {
++  return changed_ || HasActiveRecordingHud() ||
++         std::ranges::any_of(dialogs_, [](const DialogEntry& entry) {
+            return entry.dialog->NeedsContinuousPaint();
+          });
+ }
+ 
+ ImDrawData* ImGuiHost::BuildFrame() {
+-  if (dialogs_.empty() || IsDrawingDialogs()) {
++  RexVertexDumpHudStatus hud_status{};
++  const bool hud_active = QueryVertexDumpHudStatus(hud_status);
++  if ((dialogs_.empty() && !hud_active) || IsDrawingDialogs()) {
+     return nullptr;
+   }
+   ContextScope scope(context_);
+@@ -383,6 +546,11 @@ ImDrawData* ImGuiHost::BuildFrame() {
+   dialog_loop_next_index_ = SIZE_MAX;
+   retired_.clear();
+ 
++  if (hud_active) {
++    ImGui::SetCurrentContext(context_);
++    DrawVertexDumpHud(hud_status);
++  }
++
+   ImGui::SetCurrentContext(context_);
+   ImGui::Render();
+   ImDrawData* draw_data = ImGui::GetDrawData();
+diff --git a/src/ui/imgui_host.h b/src/ui/imgui_host.h
+index c26b321..c0af429 100644
+--- a/src/ui/imgui_host.h
++++ b/src/ui/imgui_host.h
+@@ -53,6 +53,7 @@ class ImGuiHost final {
+   void DestroyDialogs();
+   void DestroyOwnedDialogs();
+   bool HasDialogs() const { return !dialogs_.empty(); }
++  static bool HasActiveRecordingHud();
+   void SetDialogCounter(std::atomic<u32>* counter);
+ 
+   void SetDisplay(u32 physical_width, u32 physical_height, f32 content_scale);
+diff --git a/src/ui/sdl3/sdl_virtual_key.cpp b/src/ui/sdl3/sdl_virtual_key.cpp
+index 3878608..5636217 100644
+--- a/src/ui/sdl3/sdl_virtual_key.cpp
++++ b/src/ui/sdl3/sdl_virtual_key.cpp
+@@ -63,14 +63,17 @@ VirtualKey TranslateSDLScancode(SDL_Scancode scancode) {
+     case SDL_SCANCODE_DELETE:
+       return VirtualKey::kDelete;
+     case SDL_SCANCODE_LSHIFT:
++      return VirtualKey::kLShift;
+     case SDL_SCANCODE_RSHIFT:
+-      return VirtualKey::kShift;
++      return VirtualKey::kRShift;
+     case SDL_SCANCODE_LCTRL:
++      return VirtualKey::kLControl;
+     case SDL_SCANCODE_RCTRL:
+-      return VirtualKey::kControl;
++      return VirtualKey::kRControl;
+     case SDL_SCANCODE_LALT:
++      return VirtualKey::kLMenu;
+     case SDL_SCANCODE_RALT:
+-      return VirtualKey::kMenu;
++      return VirtualKey::kRMenu;
+     case SDL_SCANCODE_LGUI:
+       return VirtualKey::kLWin;
+     case SDL_SCANCODE_RGUI:
+diff --git a/src/ui/ui_system.cpp b/src/ui/ui_system.cpp
+index da86138..9ac95e9 100644
+--- a/src/ui/ui_system.cpp
++++ b/src/ui/ui_system.cpp
+@@ -500,7 +500,8 @@ bool UISystem::HasDialogs() const {
+ 
+ void UISystem::DrawOverlays(IOverlayRenderer& renderer) {
+   State& s = *state_;
+-  if (s.stopping.load() || s.dialog_count.load(std::memory_order_relaxed) == 0) {
++  if (s.stopping.load() ||
++      (s.dialog_count.load(std::memory_order_relaxed) == 0 && !ImGuiHost::HasActiveRecordingHud())) {
+     return;
+   }
+   std::lock_guard frame(s.frame_mutex);

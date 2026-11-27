@@ -1,0 +1,188 @@
+// joy_ride_turbo - ReXGlue Recompiled PC Port
+
+#include <atomic>
+#include <bit>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include <imgui.h>
+#include <rex/app/title_app.h>
+#include <rex/gpu/graphics_system.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/settings_registry.h>
+#include <rex/ui/ui_system.h>
+
+#include "generated/default/joy_ride_turbo_init.h"
+
+extern std::atomic<double> g_jrt_target_fps;
+extern std::atomic<bool> g_jrt_sona_active;
+extern std::mutex g_jrt_sona_credit_mtx;
+extern std::string g_jrt_sona_credit_text;
+extern std::string g_jrt_sona_credit_url;
+
+namespace {
+
+// Subtle, non-interactive bottom-right attribution badge required by 360sona Terms.
+class SonaCreditBadge final : public rex::ui::DialogBase {
+ public:
+  bool Draw(ImGuiIO& io) override {
+    if (!g_jrt_sona_active.load(std::memory_order_relaxed)) {
+      return true;
+    }
+    std::string label;
+    {
+      std::lock_guard<std::mutex> lock(g_jrt_sona_credit_mtx);
+      label = g_jrt_sona_credit_text + "  |  360sona.com";
+    }
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+        ImGuiWindowFlags_AlwaysAutoResize;
+    const float margin = 12.0f;
+    ImGui::SetNextWindowPos(
+        ImVec2(io.DisplaySize.x - margin, io.DisplaySize.y - margin),
+        ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.55f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 4.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    if (ImGui::Begin("##360sona_credit", nullptr, flags)) {
+      ImGui::TextColored(ImVec4(0.92f, 0.96f, 0.90f, 0.85f), "%s", label.c_str());
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+    return true;
+  }
+};
+
+// Verified 1/30s (0x3D088889) simulation, timer, and physics timestep constants
+// across Joy Ride Turbo's Xbox 360 binary (Title ID 5841125E). All 22 code-referenced sites.
+constexpr rex::u32 kGuestTimestepAddrs[] = {
+    0x82002668, 0x8200286C, 0x82008158, 0x8200823C, 0x82008414,
+    0x8200A400, 0x8200BBB0, 0x8200C010, 0x8200D0E8, 0x8200FD50,
+    0x82011150, 0x82012A40, 0x82012B28, 0x82012CA0, 0x82012D88,
+    0x82019BA8, 0x8201CF1C, 0x8201FABC, 0x8202B558, 0x8202C568,
+    0x8202D390, 0x8202D860,
+};
+constexpr rex::u32 kOriginalDt30Bits = 0x3D088889;
+
+std::filesystem::path FindDefaultGameRoot() {
+  namespace fs = std::filesystem;
+  const fs::path candidates[] = {
+      fs::current_path() / "extracted",
+      fs::current_path() / "game",
+      fs::current_path().parent_path() / "extracted",
+  };
+  for (const auto& p : candidates) {
+    std::error_code ec;
+    if (fs::exists(p / "default.xex", ec)) {
+      return p;
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
+class JoyRideTurboApp : public rex::app::TitleApp {
+ public:
+  JoyRideTurboApp() : TitleApp("joy_ride_turbo", kPPCImageConfig) {}
+
+ protected:
+  rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
+    auto set = [&](std::string_view key, std::string_view value) {
+      (void)settings.SetText(rex::SettingLayer::kTitle, key, value);
+    };
+
+    // Auto-locate extracted assets so joy_ride_turbo.exe can be launched directly.
+    if (auto game_root = FindDefaultGameRoot(); !game_root.empty()) {
+      set("title.game_root", game_root.string());
+    }
+
+    // Unlock full XBLA title (non-trial), expand memory budget, allow .rdata timestep patch.
+    set("kernel.license_mask", "1");
+    set("runtime.title_memory_mb", "0");
+    set("runtime.writable_code_segments", "true");
+
+    // Window & graphics defaults: 1440p (2x), 16x AF, 120 FPS target.
+    set("ui.title", "Joy Ride Turbo");
+    set("ui.video_mode_refresh_rate", "240");
+    set("gpu.vsync", "false");
+    set("gpu.frame_limit", "120.0");
+    set("gpu.resolution_scale_x", "2");
+    set("gpu.resolution_scale_y", "2");
+    set("gpu.anisotropic_override", "5");
+    set("gpu.d3d12.readback_resolve", "false");
+    set("gpu.xenos.readback_memexport", "false");
+    set("gpu.d3d12.submit_on_primary_buffer_end", "false");
+
+    // Native PC racing keyboard bindings matched to Joy Ride Turbo's data/input/gamepad.lua
+    // (controllers still work simultaneously). Explicitly override all rexhid defaults so
+    // Shift+Arrows (DPad) and Arrows (Right Stick) never collide with driving controls.
+    set("hid.mnk_mode", "true");
+    set("hid.keybind_right_trigger", "W,Up");            // Accelerate (RT)
+    set("hid.keybind_left_trigger", "S,Down");           // Brake / Reverse (LT)
+    set("hid.keybind_lstick_left", "A,Left");            // Steer Left / Air Spin
+    set("hid.keybind_lstick_right", "D,Right");          // Steer Right / Air Spin
+    set("hid.keybind_lstick_up", "W,Up");                // Air Flip Up / Menu Up
+    set("hid.keybind_lstick_down", "S,Down");            // Air Flip Down / Menu Down
+    set("hid.keybind_x", "LShift");                      // Drift (X)
+    set("hid.keybind_b", "Space,Backspace");             // Boost / Menu Back (B)
+    set("hid.keybind_a", "Return,E");                    // Use Item / Select (A)
+    set("hid.keybind_y", "C");                           // Look Behind (Y)
+    set("hid.keybind_left_shoulder", "Q");               // Look Behind / Prev Tab (LB)
+    set("hid.keybind_right_shoulder", "V");              // Change Camera / Next Tab (RB)
+    set("hid.keybind_back", "R");                        // Reset Car (Back)
+    set("hid.keybind_start", "Escape");                  // Pause (Start)
+    set("hid.keybind_rstick_up", "I");                   // Air Flip / Wheelie (RS Up)
+    set("hid.keybind_rstick_down", "K");                 // Air Flip (RS Down)
+    set("hid.keybind_rstick_left", "J");                 // Air Roll Left / Cam Left (RS Left)
+    set("hid.keybind_rstick_right", "L");                // Air Roll Right / Cam Right (RS Right)
+    set("hid.keybind_rstick_press", "H");                // Horn (RS Click)
+    set("hid.keybind_lstick_press", "");                 // Unbound (avoid colliding with A/F)
+    set("hid.keybind_dpad_up", "Numpad8");               // D-Pad Up (avoid Shift+Up)
+    set("hid.keybind_dpad_down", "Numpad2");             // D-Pad Down (avoid Shift+Down)
+    set("hid.keybind_dpad_left", "Numpad4");             // D-Pad Left (avoid Shift+Left)
+    set("hid.keybind_dpad_right", "Numpad6");            // D-Pad Right (avoid Shift+Right)
+
+    return rex::app::TitleApp::OnConfigure(settings);
+  }
+
+  rex::Result<void> OnInit() override {
+    auto res = rex::app::TitleApp::OnInit();
+    if (!res) return res;
+    if (auto* ui = FindUI()) {
+      ui->AddDialog(std::make_unique<SonaCreditBadge>());
+    }
+    return res;
+  }
+
+  rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
+    // Scale the game's fixed 1/30s timestep constants to match target FPS
+    // so 120 FPS (or any target FPS: 30, 60, 120, 144, 165, 240) runs at true 1.0x real-time speed.
+    auto* base = title.GetMembase().GetBase();
+    if (base != nullptr) {
+      double target_fps = GetGraphics().GetSettings().frame_limit.Get();
+      g_jrt_target_fps.store(target_fps, std::memory_order_relaxed);
+      double sim_fps = (target_fps > 0.0) ? target_fps : 120.0;
+      float new_dt = static_cast<float>(1.0 / sim_fps);
+      rex::u32 bits_be = __builtin_bswap32(std::bit_cast<rex::u32>(new_dt));
+      for (rex::u32 addr : kGuestTimestepAddrs) {
+        rex::u32 orig_be = 0;
+        std::memcpy(&orig_be, base + addr, sizeof(orig_be));
+        if (__builtin_bswap32(orig_be) == kOriginalDt30Bits) {
+          std::memcpy(base + addr, &bits_be, sizeof(bits_be));
+        }
+      }
+    }
+    return rex::app::TitleApp::OnTitleLaunch(title);
+  }
+};
+
+REX_TITLE_APP(JoyRideTurboApp)

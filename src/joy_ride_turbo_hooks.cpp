@@ -1,0 +1,562 @@
+// joy_ride_turbo - ReXGlue Recompiled Project Hooks & Telemetry
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <rex/ppc/hook.h>
+
+#include "generated/default/joy_ride_turbo_funcs.h"
+
+std::atomic<double> g_jrt_target_fps{120.0};
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+struct TelemetryState {
+  bool initialized = false;
+  bool analyze_enabled = false;
+  bool autotest_enabled = false;
+  bool unlock_sync = false;
+  std::string csv_path;
+  std::string summary_path;
+  std::ofstream csv;
+  std::mutex mtx;
+  std::atomic<rex::u64> frame_count{0};
+  Clock::time_point start_time{};
+  Clock::time_point last_swap{};
+  std::vector<double> frametimes_ms;
+  rex::u32 last_fb_w = 0;
+  rex::u32 last_fb_h = 0;
+  float const_82011150 = 0.0f;
+
+  void EnsureInit() {
+    if (initialized) return;
+    initialized = true;
+    if (const char* p = std::getenv("JRT_ANALYZE_CSV"); p && *p) {
+      analyze_enabled = true;
+      csv_path = p;
+      summary_path = csv_path + ".summary.txt";
+      csv.open(csv_path, std::ios::out | std::ios::trunc);
+      if (csv.is_open()) {
+        csv << "frame,elapsed_s,frametime_ms,inst_fps,fb_w,fb_h\n";
+        csv.flush();
+      }
+      frametimes_ms.reserve(4096);
+    }
+    if (const char* a = std::getenv("JRT_AUTOTEST"); a && std::strcmp(a, "1") == 0) {
+      autotest_enabled = true;
+    }
+    if (const char* u = std::getenv("JRT_UNLOCK_SYNC"); u && std::strcmp(u, "1") == 0) {
+      unlock_sync = true;
+    }
+    start_time = Clock::now();
+    last_swap = start_time;
+  }
+
+  void WriteSummaryLocked() {
+    if (summary_path.empty() || frametimes_ms.size() < 5) return;
+    std::vector<double> sorted = frametimes_ms;
+    std::sort(sorted.begin(), sorted.end());
+    double sum = 0.0;
+    for (double v : sorted) sum += v;
+    double avg = sum / static_cast<double>(sorted.size());
+    auto pct = [&](double p) {
+      size_t idx = static_cast<size_t>(p * static_cast<double>(sorted.size() - 1));
+      return sorted[idx];
+    };
+    std::ofstream out(summary_path, std::ios::out | std::ios::trunc);
+    if (!out.is_open()) return;
+    out << "frames=" << frame_count.load() << "\n";
+    out << "samples=" << sorted.size() << "\n";
+    out << "avg_ms=" << avg << "\n";
+    out << "avg_fps=" << (avg > 0.0 ? 1000.0 / avg : 0.0) << "\n";
+    out << "min_ms=" << sorted.front() << "\n";
+    out << "p50_ms=" << pct(0.50) << "\n";
+    out << "p95_ms=" << pct(0.95) << "\n";
+    out << "p99_ms=" << pct(0.99) << "\n";
+    out << "max_ms=" << sorted.back() << "\n";
+    out << "fb_w=" << last_fb_w << "\n";
+    out << "fb_h=" << last_fb_h << "\n";
+    out << "const_82011150=" << const_82011150 << "\n";
+    out.flush();
+  }
+};
+
+TelemetryState& GetTelemetry() {
+  static TelemetryState state;
+  return state;
+}
+
+}  // namespace
+
+// Hook D3DDevice_SynchronizeToPresentationInterval (sub_825D2E50):
+// Bypass Xbox 360 60Hz VBlank sync — our precision host frame pacer in D3DDevice_Swap
+// locks cleanly to any target_fps (30, 60, 120, 144, 165, 240) or uncapped (0).
+REX_DETOUR(sub_825D2E50, void, (rex::u32 device)) {
+  (void)device;
+  return;
+}
+
+REX_EXTERN(__imp__sub_825D2E58);
+REX_EXTERN(__imp__sub_82BBAFD0);
+REX_EXTERN(__imp__sub_82615700);
+REX_EXTERN(__imp__sub_82390328);
+REX_EXTERN(__imp__sub_8230EE60);
+REX_EXTERN(__imp__sub_826F8EF0);
+REX_EXTERN(__imp__sub_82392F40);
+
+// Hook Xbox 360 2-VBlank frame waiter (sub_82390328):
+// Always bypass so target_fps > 60 (120/144/165/240/uncapped) is never capped at refresh_rate / 2.
+// Frame pacing is handled precisely in D3DDevice_Swap (sub_825D2E58).
+REX_HOOK_RAW(sub_82390328) {
+  (void)ctx;
+  (void)base;
+  return;
+}
+
+// Hook VBlank interrupt callback (sub_8230EE60):
+// When gpu.vsync=false, ReXGlue fires VBlank callbacks at 1000 Hz, which drives Joy Ride Turbo's
+// VBlank-synced Havok physics thread (sub_82513C80, runs every 2nd VBlank) at ~500 Hz instead of
+// target_fps. Pace VBlank delivery to 2 * sim_fps Hz (60 Hz at 30 FPS, 240 Hz at 120 FPS,
+// 288 Hz at 144 FPS) so Havok steps at exactly sim_fps Hz matching the patched 1/sim_fps timestep.
+REX_HOOK_RAW(sub_8230EE60) {
+  const double target_fps = g_jrt_target_fps.load(std::memory_order_relaxed);
+  const double vblank_hz = 2.0 * ((target_fps > 0.0) ? target_fps : 120.0);
+  const auto period = std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(1.0 / vblank_hz));
+  static Clock::time_point s_next_vblank{};
+  auto now = Clock::now();
+  if (s_next_vblank == Clock::time_point{}) {
+    s_next_vblank = now + period;
+  } else {
+    if (now < s_next_vblank) {
+      return;
+    }
+    s_next_vblank += period;
+    if (now > s_next_vblank + period * 4) {
+      s_next_vblank = now + period;
+    }
+  }
+  __imp__sub_8230EE60(ctx, base);
+}
+
+// Hook PhysicsWorld::Step (sub_826F8EF0):
+// 1. The engine's physics substepper defaults to m_fixedSubstepDt = 1/60s (+200) and computes
+//    substeps = floor(dt / m_fixedSubstepDt + 0.5f). Above 60 FPS (dt < 1/60s), that rounds to
+//    1 substep at 120 FPS (running kart physics at 2.0x speed) and 0 substeps at 144+ FPS
+//    (freezing physics). Set m_fixedSubstepDt = clamp(frame_dt, 1/300s, 1/60s) on every step
+//    so kart physics runs natively at 1 substep/frame = exact 1.00x real-time at 120/144/240 FPS
+//    without ever permanently shrinking on transient tiny dt frames.
+// 2. Keep the per-thread physics context (TLS slot 0x831DC8D8, +36) in sync with m_fixedSubstepDt.
+//    Every kart behavior reads its dt from TLS+36; leaving it at 1/60s while Havok stepped 1/240s
+//    caused guided-jump position correction (-err/dt) to explode ramp speed (73 -> 248 mph).
+// 3. Scale Havok's hkpSolverInfo::m_tau (hkpWorld + 480) and its derived fields proportionally
+//    to target_substep / (1/60s). Havok's Baumgarte penetration-ejection velocity scales as
+//    (m_tau / m_damping) / dt; keeping the stock 60 Hz m_tau at 120-240 Hz made penetration
+//    separation 2x-4x more explosive, launching karts to 190+ mph during rear-end pileups.
+REX_HOOK_RAW(sub_826F8EF0) {
+  if (ctx.r3.u32 != 0 && base != nullptr) {
+    auto rd_u32 = [&](rex::u32 addr) -> rex::u32 {
+      rex::u32 be = 0;
+      std::memcpy(&be, base + addr, 4);
+      return __builtin_bswap32(be);
+    };
+    auto rd_f32 = [&](rex::u32 addr) -> float {
+      rex::u32 u = rd_u32(addr);
+      float f = 0.0f;
+      std::memcpy(&f, &u, 4);
+      return f;
+    };
+    auto wr_f32 = [&](rex::u32 addr, float f) {
+      rex::u32 u = 0;
+      std::memcpy(&u, &f, 4);
+      rex::u32 be = __builtin_bswap32(u);
+      std::memcpy(base + addr, &be, 4);
+    };
+
+    constexpr float kStockSubstepDt = 1.0f / 60.0f;
+    const float frame_dt = static_cast<float>(ctx.f1.f64);
+    const float target_substep =
+        (frame_dt > 0.0005f && frame_dt < kStockSubstepDt)
+            ? std::max(frame_dt, 1.0f / 300.0f)
+            : kStockSubstepDt;
+    wr_f32(ctx.r3.u32 + 200, target_substep);
+
+    // Sync Havok hkpSolverInfo::m_tau and derived fields so Baumgarte recovery rate (m_tau / dt)
+    // remains invariant with stock 60 Hz Xbox 360 Havok at 120 / 144 / 165 / 240 Hz.
+    const rex::u32 hkp_world = rd_u32(ctx.r3.u32 + 8);
+    if (hkp_world != 0) {
+      const rex::u32 solver = hkp_world + 480;
+      static rex::u32 s_last_world = 0;
+      static float s_base_tau = 0.6f;
+      static float s_base_damp = 1.0f;
+      const float cur_tau = rd_f32(solver + 4);
+      const float cur_damp = rd_f32(solver + 8);
+      if (hkp_world != s_last_world) {
+        s_last_world = hkp_world;
+        s_base_tau = cur_tau;
+        s_base_damp = cur_damp;
+      }
+      const float tau_scale = std::clamp(target_substep * 60.0f, 0.1f, 1.0f);
+      const float desired_tau = s_base_tau * tau_scale;
+      // Comparing against cur_tau also catches recreated worlds reusing the same heap address.
+      if (s_base_tau > 0.01f && s_base_damp > 0.01f &&
+          std::fabs(cur_tau - desired_tau) > 1e-4f) {
+        const float tau = desired_tau;
+        const float damp = s_base_damp;
+        const float ftau = tau * 0.5f;
+        const float inv_damp = 1.0f / damp;
+        const float tau_div_damp = tau * inv_damp;
+        const float damp_div_tau = damp / tau;
+        const float damp_div_ftau = damp / ftau;
+        const float ftau_div_damp = ftau * inv_damp;
+        wr_f32(solver + 4, tau);
+        wr_f32(solver + 12, ftau);
+        for (rex::u32 i = 0; i < 4; ++i) {
+          wr_f32(solver + 48 + i * 4, tau_div_damp);
+          wr_f32(solver + 64 + i * 4, damp_div_tau);
+        }
+        wr_f32(solver + 80, damp_div_tau);
+        wr_f32(solver + 84, tau_div_damp);
+        wr_f32(solver + 88, damp_div_ftau);
+        wr_f32(solver + 92, ftau_div_damp);
+      }
+    }
+
+    rex::u32 sub_be = 0;
+    std::memcpy(&sub_be, base + ctx.r3.u32 + 200, 4);
+    const rex::u32 tls_idx = rd_u32(0x831DC8D8);
+    if (tls_idx != 0xFFFFFFFFu) {
+      const rex::u64 saved_r3 = ctx.r3.u64;
+      const double saved_f1 = ctx.f1.f64;
+      const rex::u64 saved_lr = ctx.lr;
+      ctx.r3.u64 = tls_idx;
+      __imp__KeTlsGetValue(ctx, base);
+      const rex::u32 tls = ctx.r3.u32;
+      if (tls != 0) {
+        std::memcpy(base + tls + 36, &sub_be, 4);
+      }
+      ctx.r3.u64 = saved_r3;
+      ctx.f1.f64 = saved_f1;
+      ctx.lr = saved_lr;
+    }
+  }
+  __imp__sub_826F8EF0(ctx, base);
+}
+
+// Hook SceneRenderer::InitRenderTargets (sub_82392F40):
+// 1. Switch from Xbox 360 4x MSAA 3-tile predicated tiling to the engine's native 1x MSAA
+//    single-tile path (PC already renders at 2x 2560x1440 supersampled resolution).
+//    Collapses ~3,930 tiled main-scene draws down to ~1,335 single-pass draws (~2x GPU CPU speedup).
+// 2. Switch half-res particles from 640x360 4x MSAA EDRAM-aliased (mode 2) to native full-res
+//    1x MSAA (mode 0) — sharper particles and zero 4x<->1x EDRAM ownership transfers.
+// 3. Disable Xbox 360 D3D9's half-pitch 4x MSAA fast-clear trick (0x83236CF8 = 0) so
+//    D3DDevice::Clear clears natively on 1x MSAA surfaces instead of triggering 15 nine-draw
+//    depth+stencil EDRAM transfers (~2.77 ms GPU time saved at 1440p).
+REX_HOOK_RAW(sub_82392F40) {
+  static bool keep_msaa = []() {
+    const char* s = std::getenv("JRT_KEEP_MSAA");
+    return s && std::strcmp(s, "1") == 0;
+  }();
+  if (!keep_msaa && ctx.r3.u32 != 0 && base != nullptr) {
+    uint32_t zero = 0;
+    std::memcpy(base + ctx.r3.u32 + 260, &zero, 4);    // SceneRenderer::m_msaaMode = 0 (1x MSAA)
+    std::memcpy(base + ctx.r3.u32 + 17448, &zero, 4);  // SceneRenderer::m_halfResMode = 0 (full-res)
+    std::memcpy(base + 0x83236CF8, &zero, 4);          // D3D::g_Enable4xFastClear = 0 (native clear)
+  }
+  __imp__sub_82392F40(ctx, base);
+}
+
+// XAvatarInitialize (sub_82615700) is hooked in sona_avatar_bridge.cpp (360sona SDK).
+
+// Hook D3DDevice_Swap (sub_825D2E58) for precision frame pacing & optional frametime telemetry.
+REX_HOOK_RAW(sub_825D2E58) {
+  auto& t = GetTelemetry();
+  t.EnsureInit();
+
+  const rex::u32 front_buffer = ctx.r4.u32;
+  if (t.analyze_enabled && front_buffer != 0 && base != nullptr) {
+    // Xbox 360 D3DTexture has 6-dword GPU texture fetch constant starting at +0x20.
+    // Dword 2 (+0x28): bits 0..12 = width - 1, bits 13..25 = height - 1.
+    rex::u32 raw_size = 0;
+    std::memcpy(&raw_size, base + front_buffer + 0x2C, sizeof(raw_size));
+    rex::u32 size_dw = __builtin_bswap32(raw_size);
+    rex::u32 w = (size_dw & 0x1FFF) + 1;
+    rex::u32 h = ((size_dw >> 13) & 0x1FFF) + 1;
+    rex::u32 raw_dt = 0;
+    std::memcpy(&raw_dt, base + 0x82011150, sizeof(raw_dt));
+    raw_dt = __builtin_bswap32(raw_dt);
+    float dt_val = 0.0f;
+    std::memcpy(&dt_val, &raw_dt, sizeof(dt_val));
+    std::lock_guard<std::mutex> lock(t.mtx);
+    t.last_fb_w = w;
+    t.last_fb_h = h;
+    t.const_82011150 = dt_val;
+  }
+
+  __imp__sub_825D2E58(ctx, base);
+
+  // Precision host frame pacer aligned with the patched simulation timestep.
+  // Keeps 2D menus, 3D garage, and races locked smoothly to target_fps (default 120 FPS).
+  if (!t.unlock_sync) {
+    const double target_fps = g_jrt_target_fps.load(std::memory_order_relaxed);
+    if (target_fps > 0.0) {
+      using Duration = std::chrono::steady_clock::duration;
+      const auto frame_period = std::chrono::duration_cast<Duration>(
+          std::chrono::duration<double>(1.0 / target_fps));
+      static Clock::time_point s_next_present{};
+      auto now = Clock::now();
+      if (s_next_present == Clock::time_point{} || now > s_next_present + frame_period * 2) {
+        s_next_present = now + frame_period;
+      } else {
+        auto spin_margin = std::chrono::microseconds(1500);
+        if (s_next_present > now + spin_margin) {
+          std::this_thread::sleep_until(s_next_present - spin_margin);
+        }
+        while (Clock::now() < s_next_present) {
+          std::this_thread::yield();
+        }
+        s_next_present += frame_period;
+      }
+    }
+  }
+
+  const rex::u64 frame = ++t.frame_count;
+  if (t.analyze_enabled) {
+    auto now = Clock::now();
+    std::lock_guard<std::mutex> lock(t.mtx);
+    double dt_ms = std::chrono::duration<double, std::milli>(now - t.last_swap).count();
+    double elapsed_s = std::chrono::duration<double>(now - t.start_time).count();
+    t.last_swap = now;
+    if (frame > 5 && dt_ms > 0.01 && dt_ms < 5000.0) {
+      t.frametimes_ms.push_back(dt_ms);
+    }
+    if (t.csv.is_open()) {
+      t.csv << frame << "," << elapsed_s << "," << dt_ms << ","
+            << (dt_ms > 0.0 ? 1000.0 / dt_ms : 0.0) << "," << t.last_fb_w << ","
+            << t.last_fb_h << "\n";
+      if ((frame % 30) == 0) {
+        t.csv.flush();
+        t.WriteSummaryLocked();
+      }
+    }
+  }
+}
+
+// Controller button/trigger remapper driven by JRT_PAD_MAP env var or jrt_controls.ini.
+// Format: comma-separated LOGICAL=PHYSICAL pairs (e.g. "RT=A,LT=X,X=B,B=RB,A=RT").
+struct PadRemapTable {
+  enum Slot : int {
+    kDPadUp = 0,
+    kDPadDown,
+    kDPadLeft,
+    kDPadRight,
+    kStart,
+    kBack,
+    kLS,
+    kRS,
+    kLB,
+    kRB,
+    kA,
+    kB,
+    kX,
+    kY,
+    kLT,
+    kRT,
+    kCount
+  };
+  std::array<int, kCount> src_for_logical{};
+  bool active = false;
+
+  static int ParseToken(std::string_view tok) {
+    if (tok == "DUP") return kDPadUp;
+    if (tok == "DDOWN") return kDPadDown;
+    if (tok == "DLEFT") return kDPadLeft;
+    if (tok == "DRIGHT") return kDPadRight;
+    if (tok == "START") return kStart;
+    if (tok == "BACK") return kBack;
+    if (tok == "LS") return kLS;
+    if (tok == "RS") return kRS;
+    if (tok == "LB") return kLB;
+    if (tok == "RB") return kRB;
+    if (tok == "A") return kA;
+    if (tok == "B") return kB;
+    if (tok == "X") return kX;
+    if (tok == "Y") return kY;
+    if (tok == "LT") return kLT;
+    if (tok == "RT") return kRT;
+    return -1;
+  }
+
+  static rex::u16 SlotBit(int slot) {
+    static constexpr rex::u16 kBits[14] = {
+        0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040,
+        0x0080, 0x0100, 0x0200, 0x1000, 0x2000, 0x4000, 0x8000,
+    };
+    return (slot >= 0 && slot < 14) ? kBits[slot] : 0;
+  }
+
+  void Init() {
+    for (int i = 0; i < kCount; ++i) src_for_logical[i] = i;
+    std::string spec;
+    if (const char* env = std::getenv("JRT_PAD_MAP"); env && *env) {
+      spec = env;
+    } else {
+      std::ifstream f("jrt_controls.ini");
+      std::string line;
+      while (std::getline(f, line)) {
+        if (line.rfind("pad_map=", 0) == 0) {
+          spec = line.substr(8);
+          while (!spec.empty() && (spec.back() == '\r' || spec.back() == '\n' || spec.back() == ' '))
+            spec.pop_back();
+          break;
+        }
+      }
+    }
+    if (spec.empty()) return;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+      size_t comma = spec.find(',', pos);
+      std::string_view part = (comma == std::string::npos)
+                                  ? std::string_view(spec).substr(pos)
+                                  : std::string_view(spec).substr(pos, comma - pos);
+      pos = (comma == std::string::npos) ? spec.size() + 1 : comma + 1;
+      size_t eq = part.find('=');
+      if (eq == std::string_view::npos) continue;
+      int logical = ParseToken(part.substr(0, eq));
+      int physical = ParseToken(part.substr(eq + 1));
+      if (logical >= 0 && physical >= 0) {
+        src_for_logical[logical] = physical;
+        if (logical != physical) active = true;
+      }
+    }
+  }
+
+  void Apply(rex::u16& buttons, rex::u8& lt, rex::u8& rt) const {
+    if (!active) return;
+    auto read_analog = [&](int slot) -> rex::u8 {
+      if (slot == kLT) return lt;
+      if (slot == kRT) return rt;
+      return (buttons & SlotBit(slot)) ? 255 : 0;
+    };
+    auto read_digital = [&](int slot) -> bool {
+      if (slot == kLT) return lt > 40;
+      if (slot == kRT) return rt > 40;
+      return (buttons & SlotBit(slot)) != 0;
+    };
+    rex::u16 out_buttons = buttons & static_cast<rex::u16>(0x0C00);  // preserve guide/reserved
+    for (int i = 0; i < 14; ++i) {
+      if (read_digital(src_for_logical[i])) out_buttons |= SlotBit(i);
+    }
+    const rex::u8 out_lt = read_analog(src_for_logical[kLT]);
+    const rex::u8 out_rt = read_analog(src_for_logical[kRT]);
+    buttons = out_buttons;
+    lt = out_lt;
+    rt = out_rt;
+  }
+};
+
+const PadRemapTable& GetPadRemap() {
+  static PadRemapTable table = []() {
+    PadRemapTable t;
+    t.Init();
+    return t;
+  }();
+  return table;
+}
+
+// Hook XInputGetState (sub_82BBAFD0) for controller button/trigger remapping & optional autotest.
+REX_HOOK_RAW(sub_82BBAFD0) {
+  auto& t = GetTelemetry();
+  t.EnsureInit();
+
+  const rex::u32 user_index = ctx.r3.u32;
+  const rex::u32 state_ptr = ctx.r4.u32;
+
+  __imp__sub_82BBAFD0(ctx, base);
+
+  if (ctx.r3.u32 == 0 && user_index == 0 && state_ptr != 0 && base != nullptr) {
+    const auto& remap = GetPadRemap();
+    if (remap.active) {
+      rex::u16 btn_be = 0;
+      std::memcpy(&btn_be, base + state_ptr + 4, sizeof(btn_be));
+      rex::u16 buttons = __builtin_bswap16(btn_be);
+      rex::u8 lt = base[state_ptr + 6];
+      rex::u8 rt = base[state_ptr + 7];
+      remap.Apply(buttons, lt, rt);
+      btn_be = __builtin_bswap16(buttons);
+      std::memcpy(base + state_ptr + 4, &btn_be, sizeof(btn_be));
+      base[state_ptr + 6] = lt;
+      base[state_ptr + 7] = rt;
+    }
+  }
+
+  if (t.autotest_enabled && user_index == 0 && state_ptr != 0 && base != nullptr) {
+    // Only inject synthetic A button presses after the title screen appears.
+    double elapsed_s = std::chrono::duration<double>(Clock::now() - t.start_time).count();
+    static rex::u32 s_packet = 1000;
+    rex::u16 buttons = 0;
+
+    // 19s: Press A on Title Screen ("A Start")
+    // 24s: Press A on any profile/save prompt
+    if ((elapsed_s >= 19.0 && elapsed_s < 19.6) ||
+        (elapsed_s >= 24.0 && elapsed_s < 24.6)) {
+      buttons = 0x1000;  // XINPUT_GAMEPAD_A
+    }
+
+    static bool want_race = []() {
+      const char* r = std::getenv("JRT_AUTOTEST_RACE");
+      return r && std::strcmp(r, "1") == 0;
+    }();
+    if (want_race) {
+      // Navigate menus into a race after garage settles
+      if ((elapsed_s >= 32.0 && elapsed_s < 32.5) ||
+          (elapsed_s >= 35.0 && elapsed_s < 35.5) ||
+          (elapsed_s >= 38.0 && elapsed_s < 38.5) ||
+          (elapsed_s >= 41.0 && elapsed_s < 41.5)) {
+        buttons = 0x1000;  // XINPUT_GAMEPAD_A
+      }
+    }
+
+    static bool want_drive = []() {
+      const char* d = std::getenv("JRT_AUTOTEST_DRIVE");
+      return d && std::strcmp(d, "1") == 0;
+    }();
+    rex::u8 right_trigger = 0;
+    rex::i16 thumb_lx = 0;
+    if (want_drive && elapsed_s >= 53.0) {
+      right_trigger = 0xFF;
+      // Gentle steering oscillation later in the straightaway to keep moving through turns.
+      if (elapsed_s >= 66.0 && elapsed_s < 68.5) {
+        thumb_lx = 10000;
+      } else if (elapsed_s >= 68.5 && elapsed_s < 70.5) {
+        thumb_lx = -8000;
+      }
+    }
+
+    if (buttons != 0 || right_trigger != 0) {
+      // Ensure return status is ERROR_SUCCESS (0) and write big-endian XINPUT_STATE.
+      ctx.r3.u64 = 0;
+      rex::u32 pkt_be = __builtin_bswap32(++s_packet);
+      rex::u16 btn_be = __builtin_bswap16(buttons);
+      rex::u16 lx_be = __builtin_bswap16(static_cast<rex::u16>(thumb_lx));
+      std::memcpy(base + state_ptr + 0, &pkt_be, sizeof(pkt_be));
+      std::memcpy(base + state_ptr + 4, &btn_be, sizeof(btn_be));
+      base[state_ptr + 6] = 0;
+      base[state_ptr + 7] = right_trigger;
+      std::memcpy(base + state_ptr + 8, &lx_be, sizeof(lx_be));
+    }
+  }
+}
