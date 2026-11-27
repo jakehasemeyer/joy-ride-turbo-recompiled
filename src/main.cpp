@@ -145,7 +145,6 @@ class JoyRideTurboApp : public rex::app::TitleApp {
     set("gpu.anisotropic_override", "5");
     set("gpu.d3d12.readback_resolve", "false");
     set("gpu.xenos.readback_memexport", "false");
-    set("gpu.xenos.occlusion_query_enable", "false");
     set("gpu.d3d12.submit_on_primary_buffer_end", "false");
 
     // Native PC racing keyboard bindings matched to Joy Ride Turbo's data/input/gamepad.lua
