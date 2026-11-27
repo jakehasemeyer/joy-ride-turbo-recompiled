@@ -24,6 +24,7 @@
 #include <rex/app/title_app.h>
 #include <rex/gpu/graphics_system.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
 #include <rex/settings_registry.h>
 #include <rex/ui/ui_system.h>
 
@@ -189,11 +190,26 @@ class JoyRideTurboApp : public rex::app::TitleApp {
   }
 
   rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
+    const auto& gs = GetGraphics().GetSettings();
+    const double target_fps = gs.frame_limit.Get();
+    const int scale_x = gs.resolution_scale_x.Get();
+    const int scale_y = gs.resolution_scale_y.Get();
+    const int eff_w = 1280 * scale_x;
+    const int eff_h = 720 * scale_y;
+    const char* msaa_env = std::getenv("JRT_KEEP_MSAA");
+    const bool keep_msaa = msaa_env && std::strcmp(msaa_env, "1") == 0;
+    REXLOG_INFO(
+        "[JRT Config] driver={} | resolution={}x{} ({}x{}) | target_fps={} | vsync={} | "
+        "msaa={} | aniso_override={}",
+        GetGraphics().GetDriverName(), eff_w, eff_h, scale_x, scale_y,
+        (target_fps > 0.0) ? std::to_string(static_cast<int>(target_fps + 0.5)) : "uncapped",
+        gs.vsync.Get() ? "on" : "off", keep_msaa ? "4x" : "1x",
+        gs.anisotropic_override.Get());
+
     // Scale the game's fixed 1/30s timestep constants to match target FPS
     // so 120 FPS (or any target FPS: 30, 60, 120, 144, 165, 240) runs at true 1.0x real-time speed.
     auto* base = title.GetMembase().GetBase();
     if (base != nullptr) {
-      double target_fps = GetGraphics().GetSettings().frame_limit.Get();
       g_jrt_target_fps.store(target_fps, std::memory_order_relaxed);
       double sim_fps = (target_fps > 0.0) ? target_fps : 120.0;
       float new_dt = static_cast<float>(1.0 / sim_fps);
