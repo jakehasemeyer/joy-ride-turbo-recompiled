@@ -33,8 +33,8 @@ An experimental native Windows x64 static recompilation port & PC Builder for **
   - Simultaneous Xbox / SDL3 controller support with full button/trigger remapping and automatic conflict swapping in the PC Builder.
 
 ## Building from Your Own Xbox 360 Dump
-### Option A — Use the PC Builder (Recommended)
-1. Download the latest `JoyRideTurboBuilder` release archive from **Releases** (or compile `builder/JoyRideTurboBuilder.cs` with `builder/build_builder.ps1`).
+### Option A: Use the PC Builder (Recommended)
+1. Download the standalone `JoyRideTurboBuilder.exe` from **Releases** (or compile `builder/JoyRideTurboBuilder.cs` with `builder/build_builder.ps1`).
 2. Install the prerequisites shown in the Builder's **Installed Requirements** tab:
    - Visual Studio 2022 (Desktop C++ + Clang)
    - CMake 3.25+ and Ninja
@@ -42,7 +42,7 @@ An experimental native Windows x64 static recompilation port & PC Builder for **
    - [360sona Native SDK](https://360sona.com) (free Windows x64 SDK, unpacked under `thirdparty/sona-sdk/`)
 3. Launch `JoyRideTurboBuilder.exe`, select your legal Xbox 360 *Joy Ride Turbo* dump (`LIVE` STFS package or extracted `default.xex`), and click **Build PC Port**.
 
-### Option B — Command Line
+### Option B: Command Line
 ```powershell
 # 1. Extract your legally dumped STFS (LIVE) package
 rexglue vfs dump "<path-to-5841125E-LIVE-package>" ../extracted
@@ -59,5 +59,5 @@ cmake --build --preset win-amd64-release
 
 ## Credits & Attribution
 - Static recompilation runtime: [**ReXGlue SDK**](https://github.com/rexglue/rexglue-sdk)
-- Xbox 360 Avatars: **Powered by 360sona** — [https://360sona.com](https://360sona.com)
+- Xbox 360 Avatars: **Powered by 360sona** ([https://360sona.com](https://360sona.com))
 - *Joy Ride Turbo* is copyright © Microsoft Corporation / BigPark. This project is an independent, unofficial recompilation toolkit and is not affiliated with or endorsed by Microsoft, Xbox, BigPark, or 360sona.

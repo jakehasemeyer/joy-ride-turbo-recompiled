@@ -1,4 +1,4 @@
-// Joy Ride Turbo: Recompiled — Legal Local PC Port Builder (WPF)
+// Joy Ride Turbo: Recompiled - Legal Local PC Port Builder (WPF)
 // 100% original procedural UI inspired by arcade desert racing menus.
 // Zero copyrighted game assets or binaries included. Compiles locally from user's own Xbox 360 dump.
 
@@ -204,7 +204,7 @@ namespace JoyRideTurboBuilder
 
         public BuilderWindow(string[] args)
         {
-            Title = "Joy Ride Turbo: Recompiled — PC Builder";
+            Title = "Joy Ride Turbo: Recompiled - PC Builder";
             Width = 1280;
             Height = 720;
             MinWidth = 1024;
@@ -382,21 +382,28 @@ namespace JoyRideTurboBuilder
                     break;
                 }
             }
-            if (string.IsNullOrEmpty(_assetsDir)) return;
-            _imgBackdrop = LoadBitmap(Path.Combine(_assetsDir, "menu_backdrop.png"));
-            _imgRibbon = LoadBitmap(Path.Combine(_assetsDir, "ribbon_active.png"));
-            _imgBtnA = LoadBitmap(Path.Combine(_assetsDir, "btn_a.png"));
-            _imgBtnB = LoadBitmap(Path.Combine(_assetsDir, "btn_b.png"));
+            if (!string.IsNullOrEmpty(_assetsDir))
+            {
+                _imgBackdrop = LoadBitmap(Path.Combine(_assetsDir, "menu_backdrop.png"));
+                _imgRibbon = LoadBitmap(Path.Combine(_assetsDir, "ribbon_active.png"));
+                _imgBtnA = LoadBitmap(Path.Combine(_assetsDir, "btn_a.png"));
+                _imgBtnB = LoadBitmap(Path.Combine(_assetsDir, "btn_b.png"));
+            }
+            if (_imgBackdrop == null) _imgBackdrop = LoadEmbeddedBitmap("menu_backdrop.png");
+            if (_imgRibbon == null) _imgRibbon = LoadEmbeddedBitmap("ribbon_active.png");
+            if (_imgBtnA == null) _imgBtnA = LoadEmbeddedBitmap("btn_a.png");
+            if (_imgBtnB == null) _imgBtnB = LoadEmbeddedBitmap("btn_b.png");
 
             // Load "Powered by 360sona" badge from disk or embedded assembly resource
             string[] badgePaths = new[]
             {
                 Path.Combine(exeDir, "powered_by_360sona.png"),
-                Path.Combine(_assetsDir, "powered_by_360sona.png"),
+                string.IsNullOrEmpty(_assetsDir) ? "" : Path.Combine(_assetsDir, "powered_by_360sona.png"),
                 Path.Combine(_portRoot, "builder", "powered_by_360sona.png")
             };
             foreach (var bp in badgePaths)
             {
+                if (string.IsNullOrEmpty(bp)) continue;
                 _imgSonaBadge = LoadBitmap(bp);
                 if (_imgSonaBadge != null) break;
             }
@@ -968,7 +975,7 @@ namespace JoyRideTurboBuilder
                 menuStack.Children.Add(divider);
             }
 
-            // Menu Entries — exact compact spacing, narrow condensed bold font, left-aligned column like real Main Menu!
+            // Menu Entries - exact compact spacing, narrow condensed bold font, left-aligned column like real Main Menu!
             var defs = new[]
             {
                 new[] { "Build PC Port", "build" },
@@ -1403,7 +1410,7 @@ namespace JoyRideTurboBuilder
                 Fill = new LinearGradientBrush(Color.FromArgb(145, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90)
             };
 
-            // Recessed chunky dark charcoal letter — exact authentic Joy Ride Turbo Xbox button glyph!
+            // Recessed chunky dark charcoal letter - exact authentic Joy Ride Turbo Xbox button glyph!
             var lbl = new TextBlock
             {
                 Text = letter,
@@ -1700,7 +1707,7 @@ namespace JoyRideTurboBuilder
             };
             _dumpDetailText = new TextBlock
             {
-                Text = "Accepts legally dumped STFS XBLA package (5841125E) or extracted default.xex — stays 100% offline on your PC.",
+                Text = "Accepts legally dumped STFS XBLA package (5841125E) or extracted default.xex - stays 100% offline on your PC.",
                 FontFamily = new FontFamily("Segoe UI"),
                 FontSize = 11.5,
                 Foreground = B("#5A4B33"),
@@ -1795,7 +1802,7 @@ namespace JoyRideTurboBuilder
 
             _progressLabel = new TextBlock
             {
-                Text = "Ready — select your dump and press Build PC Port.",
+                Text = "Ready - select your dump and press Build PC Port.",
                 FontFamily = new FontFamily("Segoe UI Semibold"),
                 FontSize = 12,
                 Foreground = B("#382F20")
@@ -1820,7 +1827,7 @@ namespace JoyRideTurboBuilder
                 BorderBrush = B("#8C7A58"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(8),
-                Text = "[Builder] Joy Ride Turbo: Recompiled — Local PC Port Builder ready.\r\n" +
+                Text = "[Builder] Joy Ride Turbo: Recompiled - Local PC Port Builder ready.\r\n" +
                        "[Builder] Zero copyrighted assets or binaries are bundled; compilation runs strictly offline.\r\n"
             };
             Grid.SetRow(_logBox, 2);
@@ -2193,7 +2200,7 @@ namespace JoyRideTurboBuilder
             try
             {
                 var sb = new StringBuilder();
-                sb.AppendLine("# Joy Ride Turbo PC Port — Controls Configuration");
+                sb.AppendLine("# Joy Ride Turbo PC Port - Controls Configuration");
                 foreach (var def in KeyboardActionDefs)
                 {
                     string val = _keyBinds.ContainsKey(def[0]) ? _keyBinds[def[0]] : def[2];
@@ -2540,7 +2547,7 @@ namespace JoyRideTurboBuilder
             root.Children.Add(bottomBar);
 
             RefreshControlsUi();
-            return CreateThemedCard("Controls — Keyboard & Controller", root);
+            return CreateThemedCard("Controls - Keyboard & Controller", root);
         }
 
         private Border MakeTabPill(string caption, bool active, Action onClick)
@@ -2607,7 +2614,7 @@ namespace JoyRideTurboBuilder
                 BorderBrush = B("#B8A57B"),
                 Child = new TextBlock
                 {
-                    Text = "—",
+                    Text = "-",
                     FontFamily = new FontFamily("Consolas"),
                     FontSize = 11,
                     FontWeight = FontWeights.Bold,
@@ -2891,7 +2898,7 @@ namespace JoyRideTurboBuilder
                     var tb = pills[i].Child as TextBlock;
                     if (tb != null)
                     {
-                        tb.Text = cap ? "Press..." : (string.IsNullOrEmpty(slots[i]) ? "—" : slots[i]);
+                        tb.Text = cap ? "Press..." : (string.IsNullOrEmpty(slots[i]) ? "-" : slots[i]);
                         tb.Foreground = cap ? Brushes.White : (string.IsNullOrEmpty(slots[i]) ? B("#8D8166") : B("#241B10"));
                     }
                 }
@@ -2941,7 +2948,7 @@ namespace JoyRideTurboBuilder
             string vsPath = FindVisualStudioPath();
 
             AddToolRow("Port Source & Manifest", File.Exists(Path.Combine(_portRoot, "joy_ride_turbo_manifest.toml")), _portRoot);
-            AddToolRow("Patched ReXGlue SDK (120+ FPS GPU)", File.Exists(rexglue), string.IsNullOrEmpty(rexglue) ? "Not found — place rexglue-sdk/win-amd64 next to builder" : rexglue);
+            AddToolRow("Patched ReXGlue SDK (120+ FPS GPU)", File.Exists(rexglue), string.IsNullOrEmpty(rexglue) ? "Not found - place rexglue-sdk/win-amd64 next to builder" : rexglue);
             AddToolRow("Visual Studio 2022 C++ Tools", !string.IsNullOrEmpty(vsPath), string.IsNullOrEmpty(vsPath) ? "Install VS 2022 Build Tools (Desktop C++ + Clang)" : vsPath);
             AddToolRow("CMake (3.25+)", !string.IsNullOrEmpty(cmake), string.IsNullOrEmpty(cmake) ? "Not found on PATH" : cmake);
             AddToolRow("Ninja Build", !string.IsNullOrEmpty(ninja) || !string.IsNullOrEmpty(vsPath), string.IsNullOrEmpty(ninja) ? "Bundled with Visual Studio 2022" : ninja);
@@ -3215,7 +3222,7 @@ namespace JoyRideTurboBuilder
 
             sp.Children.Add(new TextBlock
             {
-                Text = "Use your real Xbox 360 Gamertag avatar or roll a random plain-clothes driver powered by 360sona — no Xbox 360 NAND system files required.",
+                Text = "Use your real Xbox 360 Gamertag avatar or roll a random plain-clothes driver powered by 360sona - no Xbox 360 NAND system files required.",
                 FontFamily = new FontFamily("Segoe UI"),
                 FontSize = 12.2,
                 Foreground = B("#3B3022"),
@@ -3405,7 +3412,7 @@ namespace JoyRideTurboBuilder
 
             var creditLink = new TextBlock
             {
-                Text = "Powered by 360sona — https://360sona.com (AI race drivers use plain stock outfits automatically)",
+                Text = "Powered by 360sona - https://360sona.com (AI race drivers use plain stock outfits automatically)",
                 FontFamily = new FontFamily("Segoe UI"),
                 FontSize = 11.2,
                 Foreground = B("#2A6B12"),
@@ -3558,9 +3565,9 @@ namespace JoyRideTurboBuilder
                     "100% Legal \"Bring Your Own Dump\" Architecture\n\n" +
                     "• This builder and GitHub repository contain ZERO copyrighted Microsoft / BigPark assets, textures, audio, or Xbox 360 executables.\n" +
                     "• You supply your own legally dumped copy of Joy Ride Turbo (Xbox 360 XBLA, Title ID 5841125E). Everything is extracted and statically recompiled strictly offline on your own PC.\n" +
-                    "• Independent community project — not affiliated with or endorsed by Microsoft or 360sona.\n\n" +
+                    "• Independent community project - not affiliated with or endorsed by Microsoft or 360sona.\n\n" +
                     "Credits & Licenses\n" +
-                    "• Powered by 360sona (https://360sona.com) — Xbox 360 Avatars native SDK & gamertag lookup.\n" +
+                    "• Powered by 360sona (https://360sona.com) - Xbox 360 Avatars native SDK & gamertag lookup.\n" +
                     "• ReXGlue SDK & Xenia Xenos GPU Backend (BSD-3-Clause License)\n" +
                     "• Joy Ride Turbo: Recompiled hooks, 120+ FPS physics/VBlank fixes, and procedural UI builder."
             };
@@ -3765,7 +3772,7 @@ namespace JoyRideTurboBuilder
             }
         }
 
-        // Native Windows XInput polling — automatically shows Xbox button prompts & enables gamepad navigation
+        // Native Windows XInput polling - automatically shows Xbox button prompts & enables gamepad navigation
         // ONLY when a controller is connected and actively used; reverts to mouse prompts on mouse/keyboard use.
         [StructLayout(LayoutKind.Sequential)]
         private struct XINPUT_GAMEPAD
@@ -3974,7 +3981,7 @@ namespace JoyRideTurboBuilder
             if (string.IsNullOrEmpty(_dumpPath))
             {
                 _dumpTitleText.Text = "Drop your Xbox 360 Joy Ride Turbo dump here (or click to browse)";
-                _dumpDetailText.Text = "Accepts legally dumped STFS XBLA package (5841125E) or extracted default.xex — stays 100% offline on your PC.";
+                _dumpDetailText.Text = "Accepts legally dumped STFS XBLA package (5841125E) or extracted default.xex - stays 100% offline on your PC.";
                 _dumpBadge.Background = B("#7A1A1A");
                 _dumpBadgeText.Text = "NO DUMP";
             }

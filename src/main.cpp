@@ -9,6 +9,16 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <imgui.h>
 #include <rex/app/title_app.h>
@@ -74,15 +84,30 @@ constexpr rex::u32 kOriginalDt30Bits = 0x3D088889;
 
 std::filesystem::path FindDefaultGameRoot() {
   namespace fs = std::filesystem;
-  const fs::path candidates[] = {
-      fs::current_path() / "extracted",
-      fs::current_path() / "game",
-      fs::current_path().parent_path() / "extracted",
-  };
-  for (const auto& p : candidates) {
-    std::error_code ec;
-    if (fs::exists(p / "default.xex", ec)) {
-      return p;
+  std::vector<fs::path> bases;
+#ifdef _WIN32
+  wchar_t exe_buf[MAX_PATH] = {};
+  DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    bases.push_back(fs::path(exe_buf).parent_path());
+  }
+#endif
+  std::error_code ec;
+  if (auto cwd = fs::current_path(ec); !ec && !cwd.empty()) {
+    bases.push_back(cwd);
+  }
+  for (const auto& base : bases) {
+    fs::path dir = base;
+    for (int depth = 0; depth <= 6 && !dir.empty(); ++depth) {
+      for (const char* sub : {"extracted", "game"}) {
+        fs::path candidate = dir / sub;
+        if (fs::exists(candidate / "default.xex", ec)) {
+          return candidate;
+        }
+      }
+      fs::path parent = dir.parent_path();
+      if (parent == dir) break;
+      dir = parent;
     }
   }
   return {};

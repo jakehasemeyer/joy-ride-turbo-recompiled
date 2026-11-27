@@ -804,7 +804,7 @@ class SonaRuntime {
 
       write_tex_param(0u, 1u, mat.color_tex, mat.color_addr);
       write_tex_param(1u, 2u, mat.intensity_tex, mat.intensity_addr);
-      // For reflective materials, decal_tex is a matcap rather than a UV decal — bind neutral black.
+      // For reflective materials, decal_tex is a matcap rather than a UV decal, so bind neutral black.
       int32_t decal_idx = (mat.flags & SONA_MAT_REFLECTIVE) ? -1 : mat.decal_tex;
       write_tex_param(2u, 3u, decal_idx, mat.decal_addr);
 

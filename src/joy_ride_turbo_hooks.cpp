@@ -102,7 +102,7 @@ TelemetryState& GetTelemetry() {
 }  // namespace
 
 // Hook D3DDevice_SynchronizeToPresentationInterval (sub_825D2E50):
-// Bypass Xbox 360 60Hz VBlank sync — our precision host frame pacer in D3DDevice_Swap
+// Bypass Xbox 360 60Hz VBlank sync; our precision host frame pacer in D3DDevice_Swap
 // locks cleanly to any target_fps (30, 60, 120, 144, 165, 240) or uncapped (0).
 REX_DETOUR(sub_825D2E50, void, (rex::u32 device)) {
   (void)device;
@@ -261,7 +261,7 @@ REX_HOOK_RAW(sub_826F8EF0) {
 //    single-tile path (PC already renders at 2x 2560x1440 supersampled resolution).
 //    Collapses ~3,930 tiled main-scene draws down to ~1,335 single-pass draws (~2x GPU CPU speedup).
 // 2. Switch half-res particles from 640x360 4x MSAA EDRAM-aliased (mode 2) to native full-res
-//    1x MSAA (mode 0) — sharper particles and zero 4x<->1x EDRAM ownership transfers.
+//    1x MSAA (mode 0) for sharper particles and zero 4x<->1x EDRAM ownership transfers.
 // 3. Disable Xbox 360 D3D9's half-pitch 4x MSAA fast-clear trick (0x83236CF8 = 0) so
 //    D3DDevice::Clear clears natively on 1x MSAA surfaces instead of triggering 15 nine-draw
 //    depth+stencil EDRAM transfers (~2.77 ms GPU time saved at 1440p).

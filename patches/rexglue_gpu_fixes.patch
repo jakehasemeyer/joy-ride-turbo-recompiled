@@ -500,7 +500,7 @@ index a066733..9da5b5f 100644
 +  UpdateVertexDumpHud(false, vertex_dump_session_frames_, vertex_dump_session_draws_,
 +                      vertex_dump_session_anomalies_, vertex_dump_session_dir_,
 +                      vertex_dump_summary_path_, true);
-+  REXGPU_INFO("[VertexDump] RECORDING STOPPED — saved {} frames ({} draws, {} flagged) to {}",
++  REXGPU_INFO("[VertexDump] RECORDING STOPPED - saved {} frames ({} draws, {} flagged) to {}",
 +              vertex_dump_session_frames_, vertex_dump_session_draws_,
 +              vertex_dump_session_anomalies_, vertex_dump_summary_path_);
 +  vertex_dump_jsonl_.clear();
