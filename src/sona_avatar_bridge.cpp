@@ -286,6 +286,28 @@ struct ActiveBuild {
   std::chrono::steady_clock::time_point started{};
 };
 
+struct PackedFaceInfo {
+  int32_t tex_idx = -1;
+  rex::u32 gpu_addr = 0;
+  rex::u32 width = 0;
+  rex::u32 height = 0;
+  rex::u32 pitch = 0;
+};
+
+struct LiveAvatar {
+  sona_avatar* avatar = nullptr;
+  rex::u32 p_component = 0;
+  rex::u32 p_cpu_buf = 0;
+  rex::u32 p_gpu_buf = 0;
+  rex::u8* base = nullptr;
+  PackedFaceInfo face{};
+  uint32_t expr_counts[3] = {14u, 5u, 14u};
+  std::array<uint8_t, 5> applied_expr = {0, 0, 0, 0, 0};
+  std::array<uint8_t, 5> wanted_expr = {0, 0, 0, 0, 0};
+  bool dirty = false;
+  bool retired = false;
+};
+
 class SonaRuntime {
  public:
   static SonaRuntime& Get() {
@@ -390,6 +412,60 @@ class SonaRuntime {
     queue_cv_.notify_one();
   }
 
+  void RequestExpression(rex::u32 p_component, rex::u32 eyebrow, rex::u32 eye, rex::u32 mouth) {
+    if (!p_component) return;
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> lock(live_mtx_);
+      for (auto& slot : live_avatars_) {
+        if (slot.retired || slot.p_component != p_component || slot.face.tex_idx < 0) continue;
+        const uint8_t m = (mouth < slot.expr_counts[0]) ? static_cast<uint8_t>(mouth) : 0u;
+        const uint8_t eb = (eyebrow < slot.expr_counts[1]) ? static_cast<uint8_t>(eyebrow) : 0u;
+        const uint8_t el = (eye < slot.expr_counts[2]) ? static_cast<uint8_t>(eye) : 0u;
+        rex::u32 eye_r_raw = eye;
+        if (eye_r_raw == 11u) eye_r_raw = 12u;
+        else if (eye_r_raw == 12u) eye_r_raw = 11u;
+        const uint8_t er = (eye_r_raw < slot.expr_counts[2]) ? static_cast<uint8_t>(eye_r_raw) : 0u;
+        const std::array<uint8_t, 5> next_expr = {m, eb, eb, el, er};
+        if (next_expr != slot.wanted_expr) {
+          slot.wanted_expr = next_expr;
+          slot.dirty = true;
+          notify = true;
+        }
+        break;
+      }
+    }
+    if (notify) {
+      {
+        std::lock_guard<std::mutex> ql(queue_mtx_);
+        live_work_pending_ = true;
+      }
+      queue_cv_.notify_one();
+    }
+  }
+
+  void RetireAvatarByCpuBuf(rex::u32 p_cpu_buf) {
+    if (!p_cpu_buf) return;
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> lock(live_mtx_);
+      for (auto& slot : live_avatars_) {
+        if (!slot.retired && slot.p_cpu_buf == p_cpu_buf) {
+          slot.retired = true;
+          slot.dirty = false;
+          notify = true;
+        }
+      }
+    }
+    if (notify) {
+      {
+        std::lock_guard<std::mutex> ql(queue_mtx_);
+        live_work_pending_ = true;
+      }
+      queue_cv_.notify_one();
+    }
+  }
+
   void Log(const std::string& msg) {
     if (!log_enabled_) return;
     std::lock_guard<std::mutex> lock(log_mtx_);
@@ -410,7 +486,33 @@ class SonaRuntime {
   }
   ~SonaRuntime() { Stop(); }
 
-  bool PackPose(const sona_pose_data* pose, const AssetsJob& job) {
+  static void DownsampleRgbaBox(const uint8_t* src, rex::u32 sw, rex::u32 sh,
+                                std::vector<uint8_t>& dst) {
+    const rex::u32 dw = std::max(1u, sw >> 1);
+    const rex::u32 dh = std::max(1u, sh >> 1);
+    dst.resize(static_cast<size_t>(dw) * dh * 4u);
+    for (rex::u32 y = 0; y < dh; ++y) {
+      const rex::u32 sy0 = y * 2u;
+      const rex::u32 sy1 = std::min(sy0 + 1u, sh - 1u);
+      for (rex::u32 x = 0; x < dw; ++x) {
+        const rex::u32 sx0 = x * 2u;
+        const rex::u32 sx1 = std::min(sx0 + 1u, sw - 1u);
+        const uint8_t* p00 = src + (sy0 * sw + sx0) * 4u;
+        const uint8_t* p10 = src + (sy0 * sw + sx1) * 4u;
+        const uint8_t* p01 = src + (sy1 * sw + sx0) * 4u;
+        const uint8_t* p11 = src + (sy1 * sw + sx1) * 4u;
+        uint8_t* out = dst.data() + (y * dw + x) * 4u;
+        for (int c = 0; c < 4; ++c) {
+          out[c] = static_cast<uint8_t>((int(p00[c]) + p10[c] + p01[c] + p11[c] + 2) >> 2);
+        }
+      }
+    }
+  }
+
+  bool PackPose(const sona_pose_data* pose, const AssetsJob& job, PackedFaceInfo& out_face,
+                rex::u32& out_p_component) {
+    out_face = {};
+    out_p_component = 0u;
     if (!pose || !job.base || !job.p_cpu_buf || !job.p_gpu_buf) return false;
 
     rex::u8* base = job.base;
@@ -644,36 +746,18 @@ class SonaRuntime {
       max_tex_dim >>= 1;
     }
 
-    auto downsample_rgba = [](const uint8_t* src, rex::u32 sw, rex::u32 sh,
-                              std::vector<uint8_t>& dst) {
-      const rex::u32 dw = std::max(1u, sw >> 1);
-      const rex::u32 dh = std::max(1u, sh >> 1);
-      dst.resize(static_cast<size_t>(dw) * dh * 4u);
-      for (rex::u32 y = 0; y < dh; ++y) {
-        const rex::u32 sy0 = y * 2u;
-        const rex::u32 sy1 = std::min(sy0 + 1u, sh - 1u);
-        for (rex::u32 x = 0; x < dw; ++x) {
-          const rex::u32 sx0 = x * 2u;
-          const rex::u32 sx1 = std::min(sx0 + 1u, sw - 1u);
-          const uint8_t* p00 = src + (sy0 * sw + sx0) * 4u;
-          const uint8_t* p10 = src + (sy0 * sw + sx1) * 4u;
-          const uint8_t* p01 = src + (sy1 * sw + sx0) * 4u;
-          const uint8_t* p11 = src + (sy1 * sw + sx1) * 4u;
-          uint8_t* out = dst.data() + (y * dw + x) * 4u;
-          for (int c = 0; c < 4; ++c) {
-            out[c] = static_cast<uint8_t>((int(p00[c]) + p10[c] + p01[c] + p11[c] + 2) >> 2);
-          }
-        }
-      }
-    };
-
-    // Identify which textures are used as intensity_tex or decal_tex.
+    // Identify which textures are used as intensity_tex or decal_tex, and locate the dynamic face sheet.
     // 360sona preprocesses intensity/decal textures with inverted alpha (a = 1 - opacity) and
     // premultiplied RGB for (c * tex.a + tex.rgb), whereas Xbox 360's avatar_body_opaque shader
     // expects standard alpha (0 = transparent, 255 = opaque). Convert them on pack!
     std::vector<bool> is_overlay_tex(pose->texture_count, false);
+    int32_t face_tex_idx = -1;
     for (uint32_t m_idx : draw_meshes) {
       const auto& mat = pose->materials[pose->meshes[m_idx].material];
+      if ((mat.flags & SONA_MAT_FACE) != 0 && mat.color_tex >= 0 &&
+          static_cast<uint32_t>(mat.color_tex) < pose->texture_count && face_tex_idx < 0) {
+        face_tex_idx = mat.color_tex;
+      }
       if (mat.intensity_tex >= 0 && static_cast<uint32_t>(mat.intensity_tex) < pose->texture_count) {
         is_overlay_tex[mat.intensity_tex] = true;
       }
@@ -717,7 +801,7 @@ class SonaRuntime {
       }
       if (cur_src) {
         while ((w > max_tex_dim || h > max_tex_dim) && w >= 16u && h >= 16u) {
-          downsample_rgba(cur_src, w, h, tmp_b);
+          DownsampleRgbaBox(cur_src, w, h, tmp_b);
           tmp_a.swap(tmp_b);
           cur_src = tmp_a.data();
           w >>= 1;
@@ -731,6 +815,13 @@ class SonaRuntime {
       if (gpu_cursor + total_bytes > job.gpu_size) {
         Log("PackPose: GPU texture overflow at tex " + std::to_string(tex_idx));
         return false;
+      }
+      if (face_tex_idx >= 0 && tex_idx == static_cast<rex::u32>(face_tex_idx)) {
+        out_face.tex_idx = face_tex_idx;
+        out_face.gpu_addr = gpu_base + gpu_cursor;
+        out_face.width = w;
+        out_face.height = h;
+        out_face.pitch = pitch_bytes;
       }
       rex::u8* dst_tex = base + gpu_base + gpu_cursor;
       std::memset(dst_tex, 0, total_bytes);
@@ -809,8 +900,10 @@ class SonaRuntime {
       write_tex_param(2u, 3u, decal_idx, mat.decal_addr);
 
       // Pixel shader constants gComponentConstants[0..9] (c200..c209, Usage = 13..22).
-      // 360sona's color_tex is already tinted; keep rim light (k=9) and ensure empty custom
-      // color slots (k=0..2) default to white (1,1,1,1) so nothing is multiplied by black.
+      // 360sona already bakes CustomColor1..3 (skin, hair, clothing tints) into color_tex /
+      // intensity_tex / decal_tex (sona.h: baked shaders read only params[36..39]).
+      // Always pass (1,1,1,1) for k=0..2 so body skin and hair are never double-tinted
+      // (which previously darkened body/hands relative to the head and crushed brown hair to black).
       for (rex::u32 k = 0; k < 10u; ++k) {
         const rex::u32 pd = bd + 4u + (3u + k) * 24u;
         WrU32(base, pd + 0u, 3u);        // XAVATAR_SHADER_PARAM_TYPE_PIXEL_CONSTANT
@@ -819,7 +912,7 @@ class SonaRuntime {
         float c1 = mat.params[k * 4u + 1u];
         float c2 = mat.params[k * 4u + 2u];
         float c3 = mat.params[k * 4u + 3u];
-        if (k < 3u && c0 == 0.0f && c1 == 0.0f && c2 == 0.0f) {
+        if (k < 3u) {
           c0 = c1 = c2 = c3 = 1.0f;
         }
         WrF32(base, pd + 8u, c0);
@@ -838,6 +931,7 @@ class SonaRuntime {
 
     // 5. Pack single XAVATAR_COMPONENT (52 bytes at cpu_base + comp_off).
     const rex::u32 cd = cpu_base + comp_off;
+    out_p_component = cd;
     WrU32(base, cd + 0u, comp_mask_union ? comp_mask_union : 0x1FFFu);
     WrU32(base, cd + 12u, vb_total_bytes);
     WrU32(base, cd + 16u, ib_total_bytes);
@@ -981,8 +1075,8 @@ class SonaRuntime {
     cfg.sources[0].location = nullptr;  // https://360sona.com/g
     cfg.source_count = 1;
     cfg.face_size = 256;
-    cfg.max_avatars = 16;
-    cfg.flags = SONA_CFG_STILL_FACES | SONA_CFG_NO_CPU_SKIN;
+    cfg.max_avatars = 32;
+    cfg.flags = SONA_CFG_NO_CPU_SKIN;
 
     sona_result r = sona_open(&cfg, &ctx_);
     if (r != SONA_OK || !ctx_) {
@@ -1010,18 +1104,51 @@ class SonaRuntime {
     active.reserve(16);
 
     while (!stop_requested_) {
+      // Check if any live avatar has pending expression changes or retirement.
+      bool has_live_work = false;
+      {
+        std::lock_guard<std::mutex> ll(live_mtx_);
+        for (const auto& s : live_avatars_) {
+          if (s.retired || s.dirty) {
+            has_live_work = true;
+            break;
+          }
+        }
+      }
+
       // Drain random manifest requests and new asset jobs.
       std::deque<std::function<void(sona_maker*)>> rand_tasks;
       std::deque<AssetsJob> new_jobs;
       {
         std::unique_lock<std::mutex> lock(queue_mtx_);
-        if (active.empty() && rand_queue_.empty() && assets_queue_.empty() && !stop_requested_) {
+        if (active.empty() && !has_live_work && !live_work_pending_ && rand_queue_.empty() &&
+            assets_queue_.empty() && !stop_requested_) {
           queue_cv_.wait_for(lock, std::chrono::milliseconds(50));
         }
+        live_work_pending_ = false;
         rand_tasks.swap(rand_queue_);
         while (!assets_queue_.empty() && active.size() < 12) {
           new_jobs.push_back(std::move(assets_queue_.front()));
           assets_queue_.pop_front();
+        }
+      }
+
+      // Free any retired live avatars before adding new ones so max_avatars stays well within cap.
+      {
+        std::vector<sona_avatar*> to_remove;
+        {
+          std::lock_guard<std::mutex> ll(live_mtx_);
+          for (size_t i = 0; i < live_avatars_.size();) {
+            if (live_avatars_[i].retired) {
+              if (live_avatars_[i].avatar) to_remove.push_back(live_avatars_[i].avatar);
+              live_avatars_.erase(live_avatars_.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+              ++i;
+            }
+          }
+        }
+        for (sona_avatar* av : to_remove) {
+          sona_avatar_remove(av);
         }
       }
 
@@ -1048,13 +1175,71 @@ class SonaRuntime {
         }
       }
 
-      if (!active.empty()) {
-        sona_update(ctx_, 1.0 / 60.0, nullptr, nullptr);
+      // Collect dirty dynamic expression updates across all live avatars.
+      struct ExprTask {
+        sona_avatar* avatar = nullptr;
+        rex::u32 p_component = 0;
+        std::array<uint8_t, 5> expr{};
+      };
+      std::vector<ExprTask> expr_tasks;
+      {
+        std::lock_guard<std::mutex> ll(live_mtx_);
+        for (auto& slot : live_avatars_) {
+          if (!slot.retired && slot.dirty && slot.avatar && slot.face.tex_idx >= 0) {
+            expr_tasks.push_back({slot.avatar, slot.p_component, slot.wanted_expr});
+            slot.dirty = false;
+          }
+        }
+      }
+      for (const auto& et : expr_tasks) {
+        sona_avatar_expression(et.avatar, et.expr.data());
+      }
+
+      if (!active.empty() || !expr_tasks.empty()) {
+        sona_update(ctx_, active.empty() ? 0.0 : (1.0 / 60.0), nullptr, nullptr);
         sona_event ev{};
         while (sona_poll_event(ctx_, &ev)) {
           if (ev.type == SONA_EVENT_ERROR || ev.type == SONA_EVENT_FAILED) {
             Log("sona event type=" + std::to_string(ev.type) + " code=" + std::to_string(ev.code) +
                 " msg=" + (ev.message ? ev.message : ""));
+          }
+        }
+
+        // Copy re-baked 256x256 face textures straight into guest GPU memory for updated expressions.
+        for (const auto& et : expr_tasks) {
+          const sona_pose_data* pose = nullptr;
+          if (sona_pose(et.avatar, &pose) != SONA_OK || !pose) continue;
+          std::lock_guard<std::mutex> ll(live_mtx_);
+          for (auto& slot : live_avatars_) {
+            if (slot.retired || slot.avatar != et.avatar || slot.p_component != et.p_component) {
+              continue;
+            }
+            if (slot.face.tex_idx >= 0 &&
+                static_cast<uint32_t>(slot.face.tex_idx) < pose->texture_count && slot.base) {
+              const auto& t = pose->textures[slot.face.tex_idx];
+              if (t.format == SONA_TEX_RGBA8_SRGB && t.data && t.width > 0 && t.height > 0) {
+                rex::u32 w = t.width;
+                rex::u32 h = t.height;
+                std::vector<uint8_t> tmp_a, tmp_b;
+                const uint8_t* cur_src = static_cast<const uint8_t*>(t.data);
+                while ((w > slot.face.width || h > slot.face.height) && w >= 16u && h >= 16u) {
+                  DownsampleRgbaBox(cur_src, w, h, tmp_b);
+                  tmp_a.swap(tmp_b);
+                  cur_src = tmp_a.data();
+                  w >>= 1;
+                  h >>= 1;
+                }
+                if (w == slot.face.width && h == slot.face.height) {
+                  rex::u8* dst_tex = slot.base + slot.face.gpu_addr;
+                  const rex::u32 row_bytes = w * 4u;
+                  for (rex::u32 y = 0; y < h; ++y) {
+                    std::memcpy(dst_tex + y * slot.face.pitch, cur_src + y * row_bytes, row_bytes);
+                  }
+                  slot.applied_expr = et.expr;
+                }
+              }
+            }
+            break;
           }
         }
 
@@ -1064,12 +1249,52 @@ class SonaRuntime {
           bool timed_out = (now - active[i].started) > std::chrono::seconds(18);
           if (st == SONA_AVATAR_READY) {
             const sona_pose_data* pose = nullptr;
+            PackedFaceInfo face_info{};
+            rex::u32 p_comp = 0u;
             bool ok = (sona_pose(active[i].avatar, &pose) == SONA_OK) &&
-                      PackPose(pose, active[i].job);
+                      PackPose(pose, active[i].job, face_info, p_comp);
             if (ok) {
               g_jrt_sona_active.store(true, std::memory_order_relaxed);
             }
-            sona_avatar_remove(active[i].avatar);
+            if (ok && face_info.tex_idx >= 0 && p_comp != 0u) {
+              LiveAvatar slot{};
+              slot.avatar = active[i].avatar;
+              slot.p_component = p_comp;
+              slot.p_cpu_buf = active[i].job.p_cpu_buf;
+              slot.p_gpu_buf = active[i].job.p_gpu_buf;
+              slot.base = active[i].job.base;
+              slot.face = face_info;
+              uint32_t counts[3] = {14u, 5u, 14u};
+              if (sona_avatar_expression_counts(slot.avatar, counts) == SONA_OK) {
+                slot.expr_counts[0] = counts[0];
+                slot.expr_counts[1] = counts[1];
+                slot.expr_counts[2] = counts[2];
+              }
+              std::vector<sona_avatar*> evicted;
+              {
+                std::lock_guard<std::mutex> ll(live_mtx_);
+                for (size_t k = 0; k < live_avatars_.size();) {
+                  const auto& ex = live_avatars_[k];
+                  if (ex.retired || ex.p_gpu_buf == slot.p_gpu_buf ||
+                      ex.p_cpu_buf == slot.p_cpu_buf || ex.p_component == slot.p_component) {
+                    if (ex.avatar) evicted.push_back(ex.avatar);
+                    live_avatars_.erase(live_avatars_.begin() + static_cast<ptrdiff_t>(k));
+                  } else {
+                    ++k;
+                  }
+                }
+                while (live_avatars_.size() >= 16u) {
+                  if (live_avatars_.front().avatar) evicted.push_back(live_avatars_.front().avatar);
+                  live_avatars_.erase(live_avatars_.begin());
+                }
+                live_avatars_.push_back(slot);
+              }
+              for (sona_avatar* old_av : evicted) {
+                sona_avatar_remove(old_av);
+              }
+            } else {
+              sona_avatar_remove(active[i].avatar);
+            }
             FinishJob(active[i].job, ok);
             active.erase(active.begin() + static_cast<ptrdiff_t>(i));
           } else if (st == SONA_AVATAR_FAILED || timed_out) {
@@ -1081,14 +1306,29 @@ class SonaRuntime {
             ++i;
           }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        if (!active.empty()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
       }
     }
 
-    // Fail any remaining jobs on shutdown.
+    // Fail any remaining jobs and release all live avatars on shutdown.
     for (auto& ab : active) {
       if (ab.avatar) sona_avatar_remove(ab.avatar);
       FinishJob(ab.job, false);
+    }
+    {
+      std::vector<sona_avatar*> leftover;
+      {
+        std::lock_guard<std::mutex> ll(live_mtx_);
+        for (auto& s : live_avatars_) {
+          if (s.avatar) leftover.push_back(s.avatar);
+        }
+        live_avatars_.clear();
+      }
+      for (sona_avatar* av : leftover) {
+        sona_avatar_remove(av);
+      }
     }
     if (maker_) {
       sona_maker_free(maker_);
@@ -1145,8 +1385,12 @@ class SonaRuntime {
 
   std::mutex queue_mtx_;
   std::condition_variable queue_cv_;
+  bool live_work_pending_ = false;
   std::deque<AssetsJob> assets_queue_;
   std::deque<std::function<void(sona_maker*)>> rand_queue_;
+
+  std::mutex live_mtx_;
+  std::vector<LiveAvatar> live_avatars_;
 
   std::atomic<uint64_t> rng_seed_{0x534F4E414A525401ULL};
 
@@ -1173,6 +1417,8 @@ REX_EXTERN(__imp__sub_826154C0);
 REX_EXTERN(__imp__sub_8261F1F8);
 REX_EXTERN(__imp__sub_8261F248);
 REX_EXTERN(__imp__sub_8261E138);
+REX_EXTERN(__imp__sub_823A5EA8);
+REX_EXTERN(__imp__sub_82723838);
 
 // 1. Expand the avatar GPU pool block size from 1 MB to 4 MB so uncompressed RGBA8
 //    360sona textures + VB/IB fit comfortably with zero overflow across all 8 race cars.
@@ -1406,4 +1652,31 @@ REX_HOOK_RAW(sub_8261F248) {
 // 10. XAvatarLoadAnimation - Joy Ride Turbo drives avatars with its own racing animations.
 REX_HOOK_RAW(sub_8261E138) {
   ctx.r3.u64 = kEFail;
+}
+
+// 11. Hook Joy Ride Turbo's per-batch avatar shader param binder (sub_823A5EA8) to forward
+//     the live animated facial expression indices (+8084 eyebrow, +8088 eye, +8092 mouth)
+//     to 360sona for dynamic cached face sheet updates.
+REX_HOOK_RAW(sub_823A5EA8) {
+  if (base && ctx.r3.u32 && ctx.r4.u32) {
+    const rex::u32 renderer_obj = ctx.r3.u32;
+    const rex::u32 p_component = ctx.r4.u32;
+    const rex::u32 eyebrow = RdU32(base, renderer_obj + 8084u);
+    const rex::u32 eye = RdU32(base, renderer_obj + 8088u);
+    const rex::u32 mouth = RdU32(base, renderer_obj + 8092u);
+    SonaRuntime::Get().RequestExpression(p_component, eyebrow, eye, mouth);
+  }
+  __imp__sub_823A5EA8(ctx, base);
+}
+
+// 12. Hook AvatarAssets::Release (sub_82723838) so unloaded avatars retire their live
+//     360sona expression handle cleanly before pCpuBuf is freed.
+REX_HOOK_RAW(sub_82723838) {
+  if (base && ctx.r3.u32) {
+    const rex::u32 p_cpu_buf = RdU32(base, ctx.r3.u32 + 8u);
+    if (p_cpu_buf) {
+      SonaRuntime::Get().RetireAvatarByCpuBuf(p_cpu_buf);
+    }
+  }
+  __imp__sub_82723838(ctx, base);
 }

@@ -35,6 +35,7 @@ extern std::atomic<bool> g_jrt_sona_active;
 extern std::mutex g_jrt_sona_credit_mtx;
 extern std::string g_jrt_sona_credit_text;
 extern std::string g_jrt_sona_credit_url;
+extern std::string GetJrtPlayerNameForLog();
 
 namespace {
 
@@ -114,6 +115,63 @@ std::filesystem::path FindDefaultGameRoot() {
   return {};
 }
 
+struct SavedGraphicsConfig {
+  std::string target_fps;
+  std::string res_scale;
+  std::string gpu_backend;
+  std::string fxaa_mode;
+  bool has_keep_msaa = false;
+  bool keep_msaa = false;
+};
+
+SavedGraphicsConfig LoadSavedGraphicsConfig() {
+  namespace fs = std::filesystem;
+  SavedGraphicsConfig cfg;
+  std::vector<fs::path> candidates;
+#ifdef _WIN32
+  wchar_t exe_buf[MAX_PATH] = {};
+  DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    candidates.push_back(fs::path(exe_buf).parent_path() / "jrt_controls.ini");
+  }
+#endif
+  candidates.emplace_back("jrt_controls.ini");
+  auto trim = [](std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
+      s.pop_back();
+    }
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    if (i > 0) s.erase(0, i);
+    return s;
+  };
+  for (const auto& p : candidates) {
+    std::ifstream f(p);
+    if (!f.is_open()) continue;
+    std::string line;
+    while (std::getline(f, line)) {
+      size_t eq = line.find('=');
+      if (eq == std::string::npos || eq == 0) continue;
+      std::string k = trim(line.substr(0, eq));
+      std::string v = trim(line.substr(eq + 1));
+      if (k == "target_fps" && !v.empty()) {
+        cfg.target_fps = v;
+      } else if (k == "res_scale" && (v == "1" || v == "2" || v == "3")) {
+        cfg.res_scale = v;
+      } else if (k == "gpu_backend" && (v == "d3d12" || v == "vulkan")) {
+        cfg.gpu_backend = v;
+      } else if (k == "fxaa_mode" && (v == "none" || v == "fxaa" || v == "fxaa_extreme")) {
+        cfg.fxaa_mode = v;
+      } else if (k == "keep_msaa" && !v.empty()) {
+        cfg.has_keep_msaa = true;
+        cfg.keep_msaa = (v == "true" || v == "1");
+      }
+    }
+    break;
+  }
+  return cfg;
+}
+
 }  // namespace
 
 class JoyRideTurboApp : public rex::app::TitleApp {
@@ -137,12 +195,28 @@ class JoyRideTurboApp : public rex::app::TitleApp {
     set("runtime.writable_code_segments", "true");
 
     // Window & graphics defaults: 1440p (2x), 16x AF, 120 FPS target.
+    // Apply any user-saved graphics settings from jrt_controls.ini as title defaults
+    // (explicit CLI flags passed at launch still take precedence).
+    const SavedGraphicsConfig saved_gfx = LoadSavedGraphicsConfig();
+    const std::string eff_fps = saved_gfx.target_fps.empty() ? "120.0" : saved_gfx.target_fps;
+    const std::string eff_scale = saved_gfx.res_scale.empty() ? "2" : saved_gfx.res_scale;
     set("ui.title", "Joy Ride Turbo");
     set("ui.video_mode_refresh_rate", "240");
     set("gpu.vsync", "false");
-    set("gpu.frame_limit", "120.0");
-    set("gpu.resolution_scale_x", "2");
-    set("gpu.resolution_scale_y", "2");
+    set("gpu.frame_limit", eff_fps);
+    set("gpu.resolution_scale_x", eff_scale);
+    set("gpu.resolution_scale_y", eff_scale);
+    if (!saved_gfx.gpu_backend.empty()) {
+      set("gpu.driver", saved_gfx.gpu_backend);
+    }
+    if (!saved_gfx.fxaa_mode.empty()) {
+      set("gpu.xenos.swap_post_effect", saved_gfx.fxaa_mode);
+    }
+    if (saved_gfx.has_keep_msaa && std::getenv("JRT_KEEP_MSAA") == nullptr) {
+#ifdef _WIN32
+      _putenv_s("JRT_KEEP_MSAA", saved_gfx.keep_msaa ? "1" : "0");
+#endif
+    }
     set("gpu.anisotropic_override", "5");
     set("gpu.d3d12.readback_resolve", "false");
     set("gpu.xenos.readback_memexport", "false");
@@ -200,11 +274,11 @@ class JoyRideTurboApp : public rex::app::TitleApp {
     const bool keep_msaa = msaa_env && std::strcmp(msaa_env, "1") == 0;
     REXLOG_INFO(
         "[JRT Config] driver={} | resolution={}x{} ({}x{}) | target_fps={} | vsync={} | "
-        "msaa={} | aniso_override={}",
+        "msaa={} | aniso_override={} | player_name={}",
         GetGraphics().GetDriverName(), eff_w, eff_h, scale_x, scale_y,
         (target_fps > 0.0) ? std::to_string(static_cast<int>(target_fps + 0.5)) : "uncapped",
         gs.vsync.Get() ? "on" : "off", keep_msaa ? "4x" : "1x",
-        gs.anisotropic_override.Get());
+        gs.anisotropic_override.Get(), GetJrtPlayerNameForLog());
 
     // Scale the game's fixed 1/30s timestep constants to match target FPS
     // so 120 FPS (or any target FPS: 30, 60, 120, 144, 165, 240) runs at true 1.0x real-time speed.

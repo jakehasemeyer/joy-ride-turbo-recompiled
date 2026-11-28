@@ -14,6 +14,16 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <rex/ppc/hook.h>
 
 #include "generated/default/joy_ride_turbo_funcs.h"
@@ -116,6 +126,8 @@ REX_EXTERN(__imp__sub_82390328);
 REX_EXTERN(__imp__sub_8230EE60);
 REX_EXTERN(__imp__sub_826F8EF0);
 REX_EXTERN(__imp__sub_82392F40);
+REX_EXTERN(__imp__sub_82606458);
+REX_EXTERN(__imp__sub_82BBA508);
 
 // Hook Xbox 360 2-VBlank frame waiter (sub_82390328):
 // Always bypass so target_fps > 60 (120/144/165/240/uncapped) is never capped at refresh_rate / 2.
@@ -475,6 +487,98 @@ const PadRemapTable& GetPadRemap() {
     return t;
   }();
   return table;
+}
+
+std::string SanitizePlayerName(std::string s) {
+  auto is_space = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  while (!s.empty() && is_space(static_cast<unsigned char>(s.back()))) s.pop_back();
+  size_t lead = 0;
+  while (lead < s.size() && is_space(static_cast<unsigned char>(s[lead]))) ++lead;
+  if (lead > 0) s.erase(0, lead);
+  std::string clean;
+  clean.reserve(std::min<size_t>(s.size(), 15));
+  for (unsigned char c : s) {
+    if (c >= 0x20 && c <= 0x7E) {
+      clean.push_back(static_cast<char>(c));
+      if (clean.size() >= 15) break;
+    }
+  }
+  return clean;
+}
+
+std::string LoadCustomPlayerName() {
+  if (const char* env = std::getenv("JRT_PLAYER_NAME"); env && *env) {
+    return SanitizePlayerName(env);
+  }
+  std::vector<std::string> candidates;
+#ifdef _WIN32
+  char exe_buf[MAX_PATH] = {};
+  DWORD len = GetModuleFileNameA(nullptr, exe_buf, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    std::string exe_dir(exe_buf, len);
+    size_t slash = exe_dir.find_last_of("\\/");
+    if (slash != std::string::npos) {
+      candidates.push_back(exe_dir.substr(0, slash + 1) + "jrt_controls.ini");
+    }
+  }
+#endif
+  candidates.emplace_back("jrt_controls.ini");
+  for (const std::string& path : candidates) {
+    std::ifstream f(path);
+    if (!f.is_open()) continue;
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.rfind("player_name=", 0) == 0) {
+        std::string name = SanitizePlayerName(line.substr(12));
+        if (!name.empty()) return name;
+      }
+    }
+  }
+  return {};
+}
+
+const std::string& GetCustomPlayerName() {
+  static const std::string name = LoadCustomPlayerName();
+  return name;
+}
+
+// Exported to main.cpp for startup configuration logging.
+std::string GetJrtPlayerNameForLog() {
+  const auto& custom = GetCustomPlayerName();
+  return custom.empty() ? std::string("User") : custom;
+}
+
+// Hook XamUserGetName wrapper (sub_82606458) to apply custom in-game racer name
+// without changing the XAM profile save directory path.
+REX_HOOK_RAW(sub_82606458) {
+  const rex::u32 user_index = ctx.r3.u32;
+  const rex::u32 buf_ptr = ctx.r4.u32;
+  const rex::u32 buf_len = ctx.r5.u32;
+  __imp__sub_82606458(ctx, base);
+  if (ctx.r3.u32 == 0 && user_index == 0 && buf_ptr != 0 && buf_len > 0 && base != nullptr) {
+    const auto& custom = GetCustomPlayerName();
+    if (!custom.empty()) {
+      const size_t max_chars = std::min<size_t>(buf_len - 1, 15);
+      const size_t n = std::min<size_t>(custom.size(), max_chars);
+      std::memcpy(base + buf_ptr, custom.data(), n);
+      base[buf_ptr + n] = '\0';
+    }
+  }
+}
+
+// Hook XUserGetSigninInfo wrapper (sub_82BBA508) to populate X_USER_SIGNIN_INFO::name (+0x18).
+REX_HOOK_RAW(sub_82BBA508) {
+  const rex::u32 user_index = ctx.r3.u32;
+  const rex::u32 info_ptr = ctx.r5.u32;
+  __imp__sub_82BBA508(ctx, base);
+  if (ctx.r3.u32 == 0 && user_index == 0 && info_ptr != 0 && base != nullptr) {
+    const auto& custom = GetCustomPlayerName();
+    if (!custom.empty()) {
+      std::memset(base + info_ptr + 0x18, 0, 16);
+      const size_t n = std::min<size_t>(custom.size(), 15);
+      std::memcpy(base + info_ptr + 0x18, custom.data(), n);
+    }
+  }
 }
 
 // Hook XInputGetState (sub_82BBAFD0) for controller button/trigger remapping & optional autotest.

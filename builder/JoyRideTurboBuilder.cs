@@ -82,6 +82,8 @@ namespace JoyRideTurboBuilder
         private BitmapImage _imgSonaBadge;
         private string _avatarGamertag = "";
         private TextBox _avatarGamertagBox;
+        private string _playerName = "";
+        private TextBox _playerNameBox;
         private TextBlock _avatarStatusText;
         private Image _avatarPreviewImage;
         private WriteableBitmap _avatarPreviewBitmap;
@@ -107,6 +109,7 @@ namespace JoyRideTurboBuilder
         private string _gpuBackend = "d3d12";
         private string _fxaaMode = "fxaa"; // "none", "fxaa", "fxaa_extreme"
         private bool _keepMsaa = false;
+        private TextBlock _gfxStatusText;
         private bool _isBuilding = false;
         private CancellationTokenSource _buildCts;
 
@@ -222,6 +225,7 @@ namespace JoyRideTurboBuilder
             {
                 try { if (_avatarSpinTimer != null) _avatarSpinTimer.Stop(); } catch { }
                 try { if (_sonaPreview != null) { _sonaPreview.Dispose(); _sonaPreview = null; } } catch { }
+                try { Environment.Exit(0); } catch { }
             };
 
             DetectWorkspacePaths();
@@ -864,33 +868,35 @@ namespace JoyRideTurboBuilder
                 container.Children.Add(paperCard);
             }
 
-            // Foreground Menu Stack aligned to exact real Joy Ride Turbo Main Menu geometry!
+            // Foreground Menu Stack rotated as one rigid sheet to match the exact -2.01 deg paper tilt!
             var menuStack = new StackPanel
             {
-                Margin = new Thickness(0, 88, 0, 12),
-                VerticalAlignment = VerticalAlignment.Top
+                Margin = new Thickness(0, 96, 0, 12),
+                VerticalAlignment = VerticalAlignment.Top,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new RotateTransform(-2.01),
+                ClipToBounds = false
             };
 
-            // Iconic Chunky Vintage Crimson Italic Serif Header ("PC Builder") matching "Pause Menu" emboss, drop shadow & weathered wear-and-tear!
+            // Iconic Chunky Vintage Crimson Italic Serif Header ("Main Menu") centered inside the darker header band
             var headerGrid = new Grid
             {
-                Margin = new Thickness(64, 0, 24, 40),
+                Margin = new Thickness(66, 0, 24, 68),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 RenderTransformOrigin = new Point(0.5, 0.5),
                 ClipToBounds = false
             };
             var headerTg = new TransformGroup();
-            headerTg.Children.Add(new ScaleTransform(0.92, 1.09));
-            headerTg.Children.Add(new RotateTransform(-1.6));
+            headerTg.Children.Add(new ScaleTransform(0.94, 1.08));
             headerGrid.RenderTransform = headerTg;
 
             // Build chunky slab-serif vector geometry from DejaVu Serif (Georgia fallback) Bold Italic + matching heavy crimson stroke
             var hdrFt = new FormattedText(
-                "PC Builder",
+                "Main Menu",
                 System.Globalization.CultureInfo.CurrentUICulture,
                 FlowDirection.LeftToRight,
                 new Typeface(FontHeader, FontStyles.Italic, FontWeights.Bold, FontStretches.Normal),
-                46,
+                47,
                 Brushes.Black);
             Geometry hdrGeom = hdrFt.BuildGeometry(new Point(0, 0));
             headerGrid.Width = Math.Ceiling(hdrFt.WidthIncludingTrailingWhitespace + 12);
@@ -995,42 +1001,35 @@ namespace JoyRideTurboBuilder
                 string label = defs[i][0];
                 string key = defs[i][1];
 
-                // Progressive slight right shift per row following the paper's ~1.4 deg tilt
-                double tiltShiftX = i * 1.4;
-
                 var row = new Grid
                 {
-                    Height = 36,
-                    Margin = new Thickness(0, 1, 0, 1),
+                    Height = 39,
+                    Margin = new Thickness(0),
                     Cursor = Cursors.Hand,
                     ClipToBounds = false
                 };
 
-                // Unselected subtle aged-paper alternating band (matches Stunt Park / Xbox LIVE / Achievements!)
+                // Unselected subtle aged-paper alternating band (flush with paper tilt, matches real Main Menu!)
                 var subtleBg = new Border
                 {
-                    Margin = new Thickness(10, 2, 54, 2),
-                    Background = (i % 2 == 0) ? B("#1A7B673D") : Brushes.Transparent,
-                    CornerRadius = new CornerRadius(1),
-                    RenderTransformOrigin = new Point(0.5, 0.5),
-                    RenderTransform = new RotateTransform(-1.25)
+                    Margin = new Thickness(-14, 2, 64, 2),
+                    Background = (i % 2 == 0) ? B("#167A6E40") : Brushes.Transparent,
+                    CornerRadius = new CornerRadius(0)
                 };
                 row.Children.Add(subtleBg);
 
                 // Active Glossy Golden-Orange Protruding Ribbon (exact real sliced ribbon_active.png!)
                 var ribbon = new Grid
                 {
-                    Margin = new Thickness(-8, -3, -18, -3),
+                    Margin = new Thickness(-14, -2, -8, -2),
                     Visibility = Visibility.Collapsed,
-                    RenderTransformOrigin = new Point(0.5, 0.5),
-                    RenderTransform = new RotateTransform(-1.25),
                     Effect = new DropShadowEffect
                     {
                         Color = Colors.Black,
-                        BlurRadius = 11,
-                        ShadowDepth = 4,
+                        BlurRadius = 10,
+                        ShadowDepth = 3.5,
                         Direction = 290,
-                        Opacity = 0.55
+                        Opacity = 0.50
                     }
                 };
                 if (_imgRibbon != null)
@@ -1056,18 +1055,16 @@ namespace JoyRideTurboBuilder
                 }
                 row.Children.Add(ribbon);
 
-                // Row content: Xbox Green 'A' Jewel tucked cleanly left of aligned condensed label
+                // Row content: Xbox Green 'A' Jewel in fixed-width left column so all labels stay razor-aligned!
                 var contentPanel = new StackPanel
                 {
                     Orientation = Orientation.Horizontal,
                     VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(62 + tiltShiftX, 0, 12, 0),
-                    RenderTransformOrigin = new Point(0.5, 0.5),
-                    RenderTransform = new RotateTransform(-1.25)
+                    Margin = new Thickness(54, 0, 12, 0)
                 };
                 var aBadge = CreateXboxButtonBadge("A", "#C4F83A", "#56B806", 26);
-                aBadge.Margin = new Thickness(0, 0, 12, 0);
-                aBadge.Visibility = Visibility.Collapsed;
+                aBadge.Margin = new Thickness(0, 0, 14, 0);
+                aBadge.Visibility = Visibility.Hidden;
                 contentPanel.Children.Add(aBadge);
 
                 // Chunky bold semi-condensed grotesque vector label with letterpress emboss (unselected) & rich drop shadow (selected)
@@ -1153,7 +1150,7 @@ namespace JoyRideTurboBuilder
                 row.MouseLeave += (s, e) =>
                 {
                     if (idx != _selectedIndex)
-                        subtleBg.Background = (idx % 2 == 0) ? B("#1A7B673D") : Brushes.Transparent;
+                        subtleBg.Background = (idx % 2 == 0) ? B("#167A6E40") : Brushes.Transparent;
                 };
                 row.MouseLeftButtonDown += (s, e) => ActivateMenu(idx);
 
@@ -1238,15 +1235,14 @@ namespace JoyRideTurboBuilder
         {
             var alphaField = new double[width * height];
 
-            // 4 localized organic wear zones inspired by Pause Menu's weathered rubber-stamp wear
-            // (P foot scuff, C bottom rub, B left-stem major mottled rub-off, l/d & r light scuffs)
+            // Soft organic dusty rubber-stamp wear zones matching real "Main Menu" header
+            // (light scuff on left M foot, dusty mottled center fade on second M, subtle edge speckling)
             double[][] patches = new double[][]
             {
-                new double[] { 0.065, 0.78, 0.085, 0.30, 0.82 },
-                new double[] { 0.205, 0.75, 0.090, 0.24, 0.48 },
-                new double[] { 0.385, 0.54, 0.110, 0.48, 1.18 },
-                new double[] { 0.685, 0.72, 0.095, 0.30, 0.60 },
-                new double[] { 0.905, 0.36, 0.080, 0.28, 0.50 }
+                new double[] { 0.06, 0.78, 0.065, 0.24, 0.45 },
+                new double[] { 0.22, 0.74, 0.060, 0.20, 0.28 },
+                new double[] { 0.56, 0.52, 0.095, 0.44, 0.85 },
+                new double[] { 0.78, 0.68, 0.070, 0.24, 0.32 }
             };
 
             for (int y = 0; y < height; y++)
@@ -1257,22 +1253,20 @@ namespace JoyRideTurboBuilder
                 {
                     double u = x / (double)(width - 1);
 
-                    double coarse = Fbm2D(u * 18.0, v * 9.5, seed + 17);
-                    double med = Fbm2D(u * 46.0, v * 24.0, seed + 53);
-                    double grain = Fbm2D(u * 28.0, v * 82.0, seed + 97);
-                    double speck = ValueNoise2D(u * 135.0, v * 72.0, seed + 193);
+                    double coarse = Fbm2D(u * 20.0, v * 11.0, seed + 17);
+                    double med = Fbm2D(u * 52.0, v * 28.0, seed + 53);
+                    double grain = Fbm2D(u * 38.0, v * 68.0, seed + 97);
+                    double speck = ValueNoise2D(u * 145.0, v * 82.0, seed + 193);
 
-                    double a = 0.90 + 0.10 * coarse;
+                    double a = 0.94 + 0.06 * coarse;
 
-                    // Global paper-fiber micro-pitting & subtle uneven stamp ink density
-                    if (med < 0.36)
-                        a -= (0.36 - med) * 0.95;
-                    if (speck < 0.24 && grain < 0.56)
-                        a -= (0.24 - speck) * 2.2;
-                    if (grain < 0.26)
-                        a -= (0.26 - grain) * 0.75;
+                    // Subtle fine paper-tooth mottling (no harsh slashes)
+                    if (med < 0.30)
+                        a -= (0.30 - med) * 0.55;
+                    if (speck < 0.18 && grain < 0.50)
+                        a -= (0.18 - speck) * 1.45;
 
-                    // Localized mottled worn patches (jagged fBm-carved edges + residual speckled ink inside!)
+                    // Soft dusty worn patches with gritty crimson micro-flecks inside
                     for (int p = 0; p < patches.Length; p++)
                     {
                         double du = (u - patches[p][0]) / patches[p][2];
@@ -1283,62 +1277,15 @@ namespace JoyRideTurboBuilder
                             double dist = Math.Sqrt(d2);
                             double env = Clamp01(1.0 - dist * 0.86);
                             env = env * env;
-                            double ragged = (0.22 + 1.38 * coarse) * (0.42 + 1.05 * med);
+                            double ragged = (0.30 + 1.20 * coarse) * (0.48 + 0.95 * med);
                             double erosion = env * patches[p][4] * ragged;
-                            // Keep gritty crimson micro-flecks inside heavy worn spots like real rubber-stamp ink
-                            if (speck > 0.76)
-                                erosion *= 0.42;
+                            if (speck > 0.70)
+                                erosion *= 0.45;
                             a -= erosion;
                         }
                     }
 
                     alphaField[rowOff + x] = Clamp01(a);
-                }
-            }
-
-            // Carve deterministic fine horizontal paper-grain & angled wear scratches across the letters
-            var rng = new Random(seed + 404);
-            for (int s = 0; s < 44; s++)
-            {
-                bool isGrainScratch = (s < 30);
-                double x0 = rng.NextDouble() * width;
-                double y0 = (0.10 + rng.NextDouble() * 0.82) * height;
-                double len = isGrainScratch ? (22.0 + rng.NextDouble() * 95.0) : (12.0 + rng.NextDouble() * 44.0);
-                double deg = isGrainScratch ? (-3.2 + rng.NextDouble() * 6.4) : (-34.0 + rng.NextDouble() * 68.0);
-                double rad = deg * Math.PI / 180.0;
-                double dx = Math.Cos(rad);
-                double dy = Math.Sin(rad);
-                double halfThick = isGrainScratch ? (0.55 + rng.NextDouble() * 0.85) : (0.50 + rng.NextDouble() * 0.90);
-                double depth = isGrainScratch ? (0.34 + rng.NextDouble() * 0.48) : (0.38 + rng.NextDouble() * 0.52);
-
-                int steps = (int)Math.Ceiling(len * 1.4);
-                for (int k = 0; k <= steps; k++)
-                {
-                    double t = k / (double)Math.Max(1, steps);
-                    double taper = Math.Sin(t * Math.PI); // Natural pointed scratch ends
-                    double px = x0 + dx * len * t;
-                    double py = y0 + dy * len * t;
-                    double brk = ValueNoise2D(px * 0.22, py * 0.22, seed + 701 + s);
-                    if (brk < 0.26) continue; // Broken/ragged fibrous skip
-
-                    int minX = Math.Max(0, (int)Math.Floor(px - halfThick - 1));
-                    int maxX = Math.Min(width - 1, (int)Math.Ceiling(px + halfThick + 1));
-                    int minY = Math.Max(0, (int)Math.Floor(py - halfThick - 1));
-                    int maxY = Math.Min(height - 1, (int)Math.Ceiling(py + halfThick + 1));
-
-                    for (int yy = minY; yy <= maxY; yy++)
-                    {
-                        for (int xx = minX; xx <= maxX; xx++)
-                        {
-                            double dist = Math.Sqrt((xx - px) * (xx - px) + (yy - py) * (yy - py));
-                            if (dist <= halfThick + 0.6)
-                            {
-                                double fall = Clamp01(1.0 - dist / (halfThick + 0.6));
-                                double cut = depth * taper * fall * (0.45 + 0.75 * brk);
-                                alphaField[yy * width + xx] = Clamp01(alphaField[yy * width + xx] - cut);
-                            }
-                        }
-                    }
                 }
             }
 
@@ -1348,11 +1295,10 @@ namespace JoyRideTurboBuilder
             {
                 double a = alphaField[i];
                 if (isEmbossPass)
-                    a = 0.42 + 0.58 * a; // Subtle stamped paper impression remains even where ink flaked off
+                    a = 0.48 + 0.52 * a;
                 else
                 {
-                    // Slight contrast punch so crisp specks stay sharp and solid zones stay rich crimson
-                    a = Clamp01((a - 0.06) / 0.88);
+                    a = Clamp01((a - 0.04) / 0.92);
                 }
                 byte ab = (byte)Math.Round(a * 255.0);
                 int idx = i * 4;
@@ -1859,9 +1805,19 @@ namespace JoyRideTurboBuilder
         {
             var sp = new StackPanel();
 
+            Action markGfxDirty = () =>
+            {
+                RefreshFooterStatus();
+                if (_gfxStatusText != null)
+                {
+                    _gfxStatusText.Text = "Unsaved graphics changes - click Save Settings to keep them for future launches.";
+                    _gfxStatusText.Foreground = B("#8A4200");
+                }
+            };
+
             sp.Children.Add(MakeOptionGroup("Target Frame Rate (Physics & Race Clock 1.0× Synced)",
                 new[] { "120.0|120 FPS (Default)", "144.0|144 FPS", "165.0|165 FPS", "240.0|240 FPS", "60.0|60 FPS", "30.0|30 FPS (Xbox 360)", "0|Uncapped" },
-                _targetFps, val => { _targetFps = val; RefreshFooterStatus(); }));
+                _targetFps, val => { _targetFps = val; markGfxDirty(); }));
 
             // Side-by-side Resolution + Graphics API row to keep card compact above the garage car!
             var rowMid = new Grid { Margin = new Thickness(0, 0, 0, 2) };
@@ -1870,13 +1826,13 @@ namespace JoyRideTurboBuilder
 
             var resGroup = MakeOptionGroup("Internal Render Resolution",
                 new[] { "2|1440p (2×)", "3|2160p (3× 4K)", "1|720p (1×)" },
-                _resScale, val => { _resScale = val; RefreshFooterStatus(); });
+                _resScale, val => { _resScale = val; markGfxDirty(); });
             Grid.SetColumn(resGroup, 0);
             rowMid.Children.Add(resGroup);
 
             var apiGroup = MakeOptionGroup("Graphics API",
                 new[] { "d3d12|Direct3D 12", "vulkan|Vulkan" },
-                _gpuBackend, val => { _gpuBackend = val; RefreshFooterStatus(); });
+                _gpuBackend, val => { _gpuBackend = val; markGfxDirty(); });
             Grid.SetColumn(apiGroup, 1);
             rowMid.Children.Add(apiGroup);
             sp.Children.Add(rowMid);
@@ -1888,13 +1844,13 @@ namespace JoyRideTurboBuilder
 
             var fxaaGroup = MakeOptionGroup("FXAA Post-Process AA",
                 new[] { "fxaa|FXAA", "fxaa_extreme|FXAA Extreme", "none|Off" },
-                _fxaaMode, val => { _fxaaMode = val; RefreshFooterStatus(); });
+                _fxaaMode, val => { _fxaaMode = val; markGfxDirty(); });
             Grid.SetColumn(fxaaGroup, 0);
             rowAA.Children.Add(fxaaGroup);
 
             var msaaGroup = MakeOptionGroup("Hardware MSAA",
                 new[] { "off|Off (1× · Fast)", "4x|4× MSAA (Heavy)" },
-                _keepMsaa ? "4x" : "off", val => { _keepMsaa = (val == "4x"); RefreshFooterStatus(); });
+                _keepMsaa ? "4x" : "off", val => { _keepMsaa = (val == "4x"); markGfxDirty(); });
             Grid.SetColumn(msaaGroup, 1);
             rowAA.Children.Add(msaaGroup);
             sp.Children.Add(rowAA);
@@ -1947,23 +1903,44 @@ namespace JoyRideTurboBuilder
             var bottomBar = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
 
             var launchBtn = CreateActionButton("Launch Joy Ride Turbo", "#2E9A18", "#1C630C", LaunchBuiltGame);
-            launchBtn.Padding = new Thickness(26, 11, 26, 11);
-            launchBtn.FontSize = 15.5;
+            launchBtn.Padding = new Thickness(20, 10, 20, 10);
+            launchBtn.FontSize = 15;
             launchBtn.VerticalAlignment = VerticalAlignment.Center;
-            launchBtn.Margin = new Thickness(16, 0, 0, 0);
+            launchBtn.Margin = new Thickness(10, 0, 0, 0);
             DockPanel.SetDock(launchBtn, Dock.Right);
             bottomBar.Children.Add(launchBtn);
 
-            var hint = new TextBlock
+            var saveGfxBtn = CreateActionButton("Save Settings", "#2874A6", "#1B4F72", () =>
             {
-                Text = "Tip: Use FXAA or FXAA Extreme with 1440p/4K for crisp, smooth edges at 120+ FPS. 4× MSAA restores Xbox 360's 3-tile path (heavier GPU load).",
-                FontFamily = new FontFamily("Segoe UI"),
-                FontSize = 11.5,
+                SaveControlsConfig();
+                if (_gfxStatusText != null)
+                {
+                    string resStr = (_resScale == "3") ? "4K" : ((_resScale == "1") ? "720p" : "1440p");
+                    string fpsStr = (_targetFps == "0") ? "Uncapped" : (_targetFps.Replace(".0", "") + " FPS");
+                    string apiStr = (_gpuBackend == "vulkan") ? "Vulkan" : "D3D12";
+                    string aaStr = (_fxaaMode == "fxaa_extreme") ? "FXAA Extreme" : ((_fxaaMode == "none") ? "FXAA Off" : "FXAA");
+                    string msaaStr = _keepMsaa ? "4x MSAA" : "1x MSAA";
+                    _gfxStatusText.Text = "Saved! (" + resStr + ", " + fpsStr + ", " + apiStr + ", " + aaStr + ", " + msaaStr + ") - applies to Builder & direct launches.";
+                    _gfxStatusText.Foreground = B("#1C630C");
+                }
+            });
+            saveGfxBtn.Padding = new Thickness(16, 10, 16, 10);
+            saveGfxBtn.FontSize = 14.5;
+            saveGfxBtn.VerticalAlignment = VerticalAlignment.Center;
+            saveGfxBtn.Margin = new Thickness(12, 0, 0, 0);
+            DockPanel.SetDock(saveGfxBtn, Dock.Right);
+            bottomBar.Children.Add(saveGfxBtn);
+
+            _gfxStatusText = new TextBlock
+            {
+                Text = "Tip: Click Save Settings to keep your resolution, FPS, API, and AA preferences across restarts and direct launches.",
+                FontFamily = new FontFamily("Segoe UI Semibold"),
+                FontSize = 11.4,
                 Foreground = B("#5A4C34"),
                 TextWrapping = TextWrapping.Wrap,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            bottomBar.Children.Add(hint);
+            bottomBar.Children.Add(_gfxStatusText);
             sp.Children.Add(bottomBar);
 
             return CreateThemedCard("Graphics & Frame Rate", sp);
@@ -2190,9 +2167,44 @@ namespace JoyRideTurboBuilder
                     else if (k == "driver" && (v == "sdl3" || v == "xinput")) _padDriver = v;
                     else if (k == "model_data_dir") _modelDataDir = v;
                     else if (k == "avatar_gamertag") _avatarGamertag = v;
+                    else if (k == "player_name") _playerName = SanitizePlayerName(v);
+                    else if (k == "target_fps" && (v == "120.0" || v == "144.0" || v == "165.0" || v == "240.0" || v == "60.0" || v == "30.0" || v == "0")) _targetFps = v;
+                    else if (k == "res_scale" && (v == "1" || v == "2" || v == "3")) _resScale = v;
+                    else if (k == "gpu_backend" && (v == "d3d12" || v == "vulkan")) _gpuBackend = v;
+                    else if (k == "fxaa_mode" && (v == "fxaa" || v == "fxaa_extreme" || v == "none")) _fxaaMode = v;
+                    else if (k == "keep_msaa") _keepMsaa = (v == "true" || v == "1");
                 }
             }
             catch { }
+        }
+
+        private string BuildExeControlsIniText(string padMap, string modelDataDir)
+        {
+            return "pad_map=" + (padMap ?? "") +
+                "\r\nmodel_data_dir=" + (modelDataDir ?? "") +
+                "\r\navatar_gamertag=" + (_avatarGamertag ?? "") +
+                "\r\nplayer_name=" + (_playerName ?? "") +
+                "\r\ntarget_fps=" + (_targetFps ?? "120.0") +
+                "\r\nres_scale=" + (_resScale ?? "2") +
+                "\r\ngpu_backend=" + (_gpuBackend ?? "d3d12") +
+                "\r\nfxaa_mode=" + (_fxaaMode ?? "fxaa") +
+                "\r\nkeep_msaa=" + (_keepMsaa ? "true" : "false") + "\r\n";
+        }
+
+        private static string SanitizePlayerName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string trimmed = raw.Trim();
+            var sb = new StringBuilder(15);
+            foreach (char ch in trimmed)
+            {
+                if (ch >= 0x20 && ch <= 0x7E)
+                {
+                    sb.Append(ch);
+                    if (sb.Length >= 15) break;
+                }
+            }
+            return sb.ToString().Trim();
         }
 
         private void SaveControlsConfig()
@@ -2216,13 +2228,17 @@ namespace JoyRideTurboBuilder
                 sb.AppendLine("driver=" + _padDriver);
                 sb.AppendLine("model_data_dir=" + (_modelDataDir ?? ""));
                 sb.AppendLine("avatar_gamertag=" + (_avatarGamertag ?? ""));
+                sb.AppendLine("player_name=" + (_playerName ?? ""));
+                sb.AppendLine("target_fps=" + (_targetFps ?? "120.0"));
+                sb.AppendLine("res_scale=" + (_resScale ?? "2"));
+                sb.AppendLine("gpu_backend=" + (_gpuBackend ?? "d3d12"));
+                sb.AppendLine("fxaa_mode=" + (_fxaaMode ?? "fxaa"));
+                sb.AppendLine("keep_msaa=" + (_keepMsaa ? "true" : "false"));
                 File.WriteAllText(GetControlsIniPath(), sb.ToString());
                 if (!string.IsNullOrEmpty(_outputExe) && File.Exists(_outputExe))
                 {
                     string exeControlsPath = Path.Combine(Path.GetDirectoryName(_outputExe), "jrt_controls.ini");
-                    File.WriteAllText(exeControlsPath,
-                        "pad_map=" + BuildPadMapString() + "\r\nmodel_data_dir=" + GetEffectiveModelDataDir() +
-                        "\r\navatar_gamertag=" + (_avatarGamertag ?? "") + "\r\n");
+                    File.WriteAllText(exeControlsPath, BuildExeControlsIniText(BuildPadMapString(), GetEffectiveModelDataDir()));
                 }
             }
             catch { }
@@ -3057,21 +3073,22 @@ namespace JoyRideTurboBuilder
                 _avatarStatusText.Text = customMsg;
                 return;
             }
+            string activeName = string.IsNullOrWhiteSpace(_playerName) ? "User" : _playerName;
             string path = GetAvatarManifestPath();
             if (File.Exists(path) && new FileInfo(path).Length == 1000)
             {
                 string tagInfo = string.IsNullOrWhiteSpace(_avatarGamertag)
                     ? "Custom / Random 360sona Avatar"
-                    : ("Xbox Gamertag: " + _avatarGamertag);
-                _avatarStatusText.Text = "Active Driver Avatar: " + tagInfo + " (saved to jrt_avatar.bin)";
+                    : ("360sona Gamertag: " + _avatarGamertag);
+                _avatarStatusText.Text = "Racer Name: " + activeName + "  |  Avatar: " + tagInfo;
             }
             else if (!string.IsNullOrWhiteSpace(_avatarGamertag))
             {
-                _avatarStatusText.Text = "Gamertag configured: " + _avatarGamertag + " (will resolve on launch)";
+                _avatarStatusText.Text = "Racer Name: " + activeName + "  |  Avatar: " + _avatarGamertag + " (will resolve on launch)";
             }
             else
             {
-                _avatarStatusText.Text = "Active Driver Avatar: Default plain-clothes 360sona starter (AI drivers randomized automatically).";
+                _avatarStatusText.Text = "Racer Name: " + activeName + "  |  Avatar: Default plain-clothes 360sona starter";
             }
         }
 
@@ -3104,6 +3121,12 @@ namespace JoyRideTurboBuilder
                     {
                         _avatarGamertag = !string.IsNullOrEmpty(resolvedTag) ? resolvedTag : gamertagLabel;
                         if (_avatarGamertagBox != null) _avatarGamertagBox.Text = _avatarGamertag;
+                        if (!string.IsNullOrWhiteSpace(_avatarGamertag) &&
+                            (string.IsNullOrWhiteSpace(_playerName) || string.Equals(_playerName, "User", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            _playerName = SanitizePlayerName(_avatarGamertag);
+                            if (_playerNameBox != null) _playerNameBox.Text = _playerName;
+                        }
                         SaveControlsConfig();
                         RefreshAvatarStatusUi("Saved! " + (string.IsNullOrEmpty(_avatarGamertag) ? "Random plain avatar" : ("Gamertag \"" + _avatarGamertag + "\"")) + " ready for next launch.");
                         RequestAvatarPreview(raw, true);
@@ -3222,21 +3245,87 @@ namespace JoyRideTurboBuilder
 
             sp.Children.Add(new TextBlock
             {
-                Text = "Use your real Xbox 360 Gamertag avatar or roll a random plain-clothes driver powered by 360sona - no Xbox 360 NAND system files required.",
+                Text = "Set your in-game Xbox username and fetch your Xbox 360 Gamertag avatar (or roll a random driver via 360sona).",
                 FontFamily = new FontFamily("Segoe UI"),
-                FontSize = 12.2,
+                FontSize = 11.8,
                 Foreground = B("#3B3022"),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 10)
+                Margin = new Thickness(0, 0, 0, 8)
             });
 
             sp.Children.Add(new TextBlock
             {
-                Text = "Xbox Gamertag",
+                Text = "Racer Name / Xbox Username (In-Game, max 15 chars)",
                 FontFamily = new FontFamily("Segoe UI Bold"),
-                FontSize = 12.5,
+                FontSize = 12.2,
                 Foreground = B("#2B2114"),
-                Margin = new Thickness(0, 0, 0, 4)
+                Margin = new Thickness(0, 0, 0, 3)
+            });
+
+            Action doSavePlayerName = () =>
+            {
+                string cleaned = SanitizePlayerName(_playerNameBox != null ? _playerNameBox.Text : "");
+                _playerName = string.Equals(cleaned, "User", StringComparison.Ordinal) ? "" : cleaned;
+                if (_playerNameBox != null)
+                {
+                    _playerNameBox.Text = string.IsNullOrEmpty(_playerName) ? "User" : _playerName;
+                }
+                SaveControlsConfig();
+                string display = string.IsNullOrEmpty(_playerName) ? "User (default)" : ("\"" + _playerName + "\"");
+                RefreshAvatarStatusUi("Saved racer name: " + display + " (saves stay linked to your profile).");
+            };
+
+            var nameRow = new DockPanel { Margin = new Thickness(0, 0, 0, 9) };
+            var saveNameBtn = CreateActionButton("Save Name", "#2874A6", "#1B4F72", doSavePlayerName);
+            saveNameBtn.Padding = new Thickness(14, 5, 14, 5);
+            saveNameBtn.FontSize = 13.5;
+            saveNameBtn.Margin = new Thickness(8, 0, 0, 0);
+            DockPanel.SetDock(saveNameBtn, Dock.Right);
+            nameRow.Children.Add(saveNameBtn);
+
+            _playerNameBox = new TextBox
+            {
+                Text = string.IsNullOrWhiteSpace(_playerName) ? "User" : _playerName,
+                MaxLength = 15,
+                FontFamily = new FontFamily("Segoe UI Semibold"),
+                FontSize = 13.8,
+                Padding = new Thickness(8, 4, 8, 4),
+                Background = B("#FBF7E8"),
+                Foreground = B("#1E170F"),
+                BorderBrush = B("#B8A57B"),
+                BorderThickness = new Thickness(1.4),
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            _playerNameBox.KeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Enter)
+                {
+                    e.Handled = true;
+                    doSavePlayerName();
+                }
+            };
+            _playerNameBox.LostFocus += (s, e) =>
+            {
+                string cleaned = SanitizePlayerName(_playerNameBox.Text);
+                string normalized = string.Equals(cleaned, "User", StringComparison.Ordinal) ? "" : cleaned;
+                if (normalized != (_playerName ?? ""))
+                {
+                    _playerName = normalized;
+                    _playerNameBox.Text = string.IsNullOrEmpty(_playerName) ? "User" : _playerName;
+                    SaveControlsConfig();
+                    RefreshAvatarStatusUi();
+                }
+            };
+            nameRow.Children.Add(_playerNameBox);
+            sp.Children.Add(nameRow);
+
+            sp.Children.Add(new TextBlock
+            {
+                Text = "Xbox Gamertag (360sona 3D Avatar Lookup)",
+                FontFamily = new FontFamily("Segoe UI Bold"),
+                FontSize = 12.2,
+                Foreground = B("#2B2114"),
+                Margin = new Thickness(0, 0, 0, 3)
             });
 
             Action doFetchGamertag = () =>
@@ -3253,10 +3342,10 @@ namespace JoyRideTurboBuilder
                 FetchAvatarFromUrlAsync(url, tag, "Fetching avatar for \"" + tag + "\" from 360sona...");
             };
 
-            var inputRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var inputRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
             var fetchBtn = CreateActionButton("Fetch Gamertag", "#2E9A18", "#1C630C", doFetchGamertag);
-            fetchBtn.Padding = new Thickness(14, 6, 14, 6);
-            fetchBtn.FontSize = 14;
+            fetchBtn.Padding = new Thickness(14, 5, 14, 5);
+            fetchBtn.FontSize = 13.5;
             fetchBtn.Margin = new Thickness(8, 0, 0, 0);
             DockPanel.SetDock(fetchBtn, Dock.Right);
             inputRow.Children.Add(fetchBtn);
@@ -3265,8 +3354,8 @@ namespace JoyRideTurboBuilder
             {
                 Text = _avatarGamertag ?? "",
                 FontFamily = new FontFamily("Segoe UI Semibold"),
-                FontSize = 14,
-                Padding = new Thickness(8, 5, 8, 5),
+                FontSize = 13.8,
+                Padding = new Thickness(8, 4, 8, 4),
                 Background = B("#FBF7E8"),
                 Foreground = B("#1E170F"),
                 BorderBrush = B("#B8A57B"),
@@ -3639,7 +3728,7 @@ namespace JoyRideTurboBuilder
                 bool sel = (i == _selectedIndex);
                 var m = _menuItems[i];
                 m.RibbonGrid.Visibility = sel ? Visibility.Visible : Visibility.Collapsed;
-                m.ButtonBadge.Visibility = (sel && _controllerActive) ? Visibility.Visible : Visibility.Collapsed;
+                m.ButtonBadge.Visibility = (sel && _controllerActive) ? Visibility.Visible : Visibility.Hidden;
                 m.LabelEmbossPath.Visibility = sel ? Visibility.Collapsed : Visibility.Visible;
                 m.LabelShadowPath.Visibility = sel ? Visibility.Visible : Visibility.Collapsed;
                 if (sel)
@@ -3661,7 +3750,7 @@ namespace JoyRideTurboBuilder
                     m.LabelMainPath.Stroke = B("#1E1A16");
                     m.LabelMainPath.Effect = null;
                 }
-                m.RowBorder.Background = sel ? Brushes.Transparent : ((i % 2 == 0) ? B("#1A7B673D") : Brushes.Transparent);
+                m.RowBorder.Background = sel ? Brushes.Transparent : ((i % 2 == 0) ? B("#167A6E40") : Brushes.Transparent);
             }
 
             string key = _menuItems[_selectedIndex].PageKey;
@@ -3768,7 +3857,7 @@ namespace JoyRideTurboBuilder
             {
                 _menuItems[i].ButtonBadge.Visibility = (i == _selectedIndex && _controllerActive)
                     ? Visibility.Visible
-                    : Visibility.Collapsed;
+                    : Visibility.Hidden;
             }
         }
 
@@ -4172,12 +4261,17 @@ namespace JoyRideTurboBuilder
             psi.EnvironmentVariables["JRT_VERTEX_DUMP_OUT"] = modelDataDir;
             if (!string.IsNullOrEmpty(padMap))
                 psi.EnvironmentVariables["JRT_PAD_MAP"] = padMap;
+            if (_playerNameBox != null)
+            {
+                string cleaned = SanitizePlayerName(_playerNameBox.Text);
+                _playerName = string.Equals(cleaned, "User", StringComparison.Ordinal) ? "" : cleaned;
+            }
+            if (!string.IsNullOrEmpty(_playerName))
+                psi.EnvironmentVariables["JRT_PLAYER_NAME"] = _playerName;
             try
             {
                 string exeControlsPath = Path.Combine(Path.GetDirectoryName(_outputExe), "jrt_controls.ini");
-                File.WriteAllText(exeControlsPath,
-                    "pad_map=" + padMap + "\r\nmodel_data_dir=" + modelDataDir +
-                    "\r\navatar_gamertag=" + (_avatarGamertag ?? "") + "\r\n");
+                File.WriteAllText(exeControlsPath, BuildExeControlsIniText(padMap, modelDataDir));
             }
             catch { }
             AppendLog("[Launch] Starting: " + _outputExe + " " + args + (_keepMsaa ? " [JRT_KEEP_MSAA=1]" : "") + (!string.IsNullOrEmpty(padMap) ? (" [JRT_PAD_MAP=" + padMap + "]") : ""));
