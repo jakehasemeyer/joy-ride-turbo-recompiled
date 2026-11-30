@@ -172,6 +172,34 @@ SavedGraphicsConfig LoadSavedGraphicsConfig() {
   return cfg;
 }
 
+#ifdef _WIN32
+constexpr UINT kAppIconResourceId = 101;
+
+void ApplyWin32WindowIcon(rex::ui::IUISystem* ui) {
+  if (!ui || !ui->HasWindow()) return;
+  auto native = ui->GetNativeWindow();
+  if (!native || native->type != rex::NativeWindow::Type::kWin32 || !native->window) {
+    return;
+  }
+  HWND hwnd = static_cast<HWND>(native->window);
+  HINSTANCE hinst = GetModuleHandleW(nullptr);
+  HICON hicon_big = static_cast<HICON>(LoadImageW(
+      hinst, MAKEINTRESOURCEW(kAppIconResourceId), IMAGE_ICON,
+      GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED));
+  HICON hicon_small = static_cast<HICON>(LoadImageW(
+      hinst, MAKEINTRESOURCEW(kAppIconResourceId), IMAGE_ICON,
+      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+  if (hicon_big) {
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hicon_big));
+    SetClassLongPtrW(hwnd, GCLP_HICON, reinterpret_cast<LONG_PTR>(hicon_big));
+  }
+  if (hicon_small) {
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hicon_small));
+    SetClassLongPtrW(hwnd, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(hicon_small));
+  }
+}
+#endif
+
 }  // namespace
 
 class JoyRideTurboApp : public rex::app::TitleApp {
@@ -258,12 +286,21 @@ class JoyRideTurboApp : public rex::app::TitleApp {
     auto res = rex::app::TitleApp::OnInit();
     if (!res) return res;
     if (auto* ui = FindUI()) {
+#ifdef _WIN32
+      ApplyWin32WindowIcon(ui);
+      ui->PostTask([ui] { ApplyWin32WindowIcon(ui); });
+#endif
       ui->AddDialog(std::make_unique<SonaCreditBadge>());
     }
     return res;
   }
 
   rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
+#ifdef _WIN32
+    if (auto* ui = FindUI()) {
+      ui->PostTask([ui] { ApplyWin32WindowIcon(ui); });
+    }
+#endif
     const auto& gs = GetGraphics().GetSettings();
     const double target_fps = gs.frame_limit.Get();
     const int scale_x = gs.resolution_scale_x.Get();

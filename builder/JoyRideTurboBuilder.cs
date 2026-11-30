@@ -232,6 +232,8 @@ namespace JoyRideTurboBuilder
             InitDefaultControls();
             LoadControlsConfig();
             LoadMenuAssets();
+            var appIcon = LoadAppIcon();
+            if (appIcon != null) Icon = appIcon;
             BuildLayout();
             SelectMenu(0);
             StartControllerPolling();
@@ -415,6 +417,48 @@ namespace JoyRideTurboBuilder
             {
                 _imgSonaBadge = LoadEmbeddedBitmap("powered_by_360sona.png");
             }
+        }
+
+        private ImageSource LoadAppIcon()
+        {
+            try
+            {
+                byte[] icoBytes = null;
+                if (!string.IsNullOrEmpty(_assetsDir))
+                {
+                    var diskIco = Path.Combine(_assetsDir, "app_icon.ico");
+                    if (File.Exists(diskIco)) icoBytes = File.ReadAllBytes(diskIco);
+                }
+                if (icoBytes == null)
+                {
+                    var asm = System.Reflection.Assembly.GetExecutingAssembly();
+                    using (var s = asm.GetManifestResourceStream("app_icon.ico"))
+                    {
+                        if (s != null)
+                        {
+                            using (var tmp = new MemoryStream())
+                            {
+                                s.CopyTo(tmp);
+                                icoBytes = tmp.ToArray();
+                            }
+                        }
+                    }
+                }
+                if (icoBytes != null && icoBytes.Length > 0)
+                {
+                    // Keep all ICO resolution frames available so WPF picks native 16/24/32/48px icons.
+                    var ms = new MemoryStream(icoBytes);
+                    var dec = new IconBitmapDecoder(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                    if (dec.Frames.Count > 0) return dec.Frames[0];
+                }
+            }
+            catch { }
+            if (!string.IsNullOrEmpty(_assetsDir))
+            {
+                var diskPng = LoadBitmap(Path.Combine(_assetsDir, "app_icon.png"));
+                if (diskPng != null) return diskPng;
+            }
+            return LoadEmbeddedBitmap("app_icon.png");
         }
 
         private static BitmapImage LoadEmbeddedBitmap(string resourceName)
@@ -1855,11 +1899,11 @@ namespace JoyRideTurboBuilder
             rowAA.Children.Add(msaaGroup);
             sp.Children.Add(rowAA);
 
-            // Model Data Save Location (F9 Start/Stop Vertex Glitch Recorder)
+            // Glitch Recorder Save Location (F9 Start/Stop Model, Shader, Shadow & Mesh Flicker Recorder)
             var saveGroup = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
             saveGroup.Children.Add(new TextBlock
             {
-                Text = "Model Data Save Location (In-Game F9 Start / Stop Recorder)",
+                Text = "Glitch Recorder Save Location (In-Game F9 Start / Stop)",
                 FontFamily = new FontFamily("Segoe UI Bold"),
                 FontSize = 12.5,
                 Foreground = B("#2B2114"),
@@ -2114,7 +2158,7 @@ namespace JoyRideTurboBuilder
         {
             using (var dlg = new System.Windows.Forms.FolderBrowserDialog())
             {
-                dlg.Description = "Choose where F9 Model / Vertex Glitch Data files are saved:";
+                dlg.Description = "Choose where F9 Model / Shader / Shadow / Flicker Glitch Logs are saved:";
                 string cur = GetEffectiveModelDataDir();
                 if (Directory.Exists(cur)) dlg.SelectedPath = cur;
                 if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
@@ -2552,7 +2596,7 @@ namespace JoyRideTurboBuilder
 
             _controlsStatusText = new TextBlock
             {
-                Text = "Click any key slot to rebind (right-click to clear). In-game F9 dumps 3D model/vertex glitch data.",
+                Text = "Click any key slot to rebind (right-click to clear). In-game F9 records model, shader/shadow & mesh flicker logs.",
                 FontFamily = new FontFamily("Segoe UI"),
                 FontSize = 11.5,
                 Foreground = B("#5A4C34"),
@@ -2871,7 +2915,7 @@ namespace JoyRideTurboBuilder
             StyleTabPill(_controlsPadTabBtn, showPad);
             SetControlsStatus(showPad
                 ? "Click a controller action and press any gamepad button/trigger (or right-click to cycle)."
-                : "Click any key slot to rebind (right-click to clear). In-game F9 dumps 3D model/vertex glitch data.");
+                : "Click any key slot to rebind (right-click to clear). In-game F9 records model, shader/shadow & mesh flicker logs.");
         }
 
         private void StyleTabPill(Border pill, bool active)

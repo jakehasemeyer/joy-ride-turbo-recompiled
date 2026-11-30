@@ -14,18 +14,23 @@ $BackdropRes = Join-Path $AssetsDir 'menu_backdrop.png'
 $RibbonRes = Join-Path $AssetsDir 'ribbon_active.png'
 $BtnARes = Join-Path $AssetsDir 'btn_a.png'
 $BtnBRes = Join-Path $AssetsDir 'btn_b.png'
+$IconIcoRes = Join-Path $AssetsDir 'app_icon.ico'
+$IconPngRes = Join-Path $AssetsDir 'app_icon.png'
 
 & $Csc `
     /nologo `
     /optimize+ `
     /target:winexe `
     /platform:x64 `
+    /win32icon:"$IconIcoRes" `
     /out:$Out `
     /resource:"$BadgeRes",powered_by_360sona.png `
     /resource:"$BackdropRes",menu_backdrop.png `
     /resource:"$RibbonRes",ribbon_active.png `
     /resource:"$BtnARes",btn_a.png `
     /resource:"$BtnBRes",btn_b.png `
+    /resource:"$IconIcoRes",app_icon.ico `
+    /resource:"$IconPngRes",app_icon.png `
     /r:System.dll `
     /r:System.Core.dll `
     /r:System.Windows.Forms.dll `

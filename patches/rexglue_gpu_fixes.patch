@@ -34,6 +34,35 @@ index 6bf3b8b..f2dc4e5 100644
    get_target_property(_export_name ${_module} EXPORT_NAME)
    set(_imported rex::${_export_name})
    list(APPEND REXGLUE_IMPORTED_MODULES ${_imported})
+diff --git a/src/apu/mix.cpp b/src/apu/mix.cpp
+index ddc3e33..e4e8027 100644
+--- a/src/apu/mix.cpp
++++ b/src/apu/mix.cpp
+@@ -55,21 +55,13 @@ void RampGain(f32* planar, size_t count, f32 from, f32 to) {
+ 
+ void StreamGuard::Apply(std::span<f32, rex::apu::kAudioFrameSamples> frame, f64 peak_limit) {
+   f32 peak = 0.0f;
+-  bool finite = true;
+-  for (f32 sample : frame) {
++  for (f32& sample : frame) {
+     if (!std::isfinite(sample)) {
+-      finite = false;
+-      break;
++      sample = 0.0f;
++      continue;
+     }
+     peak = std::max(peak, std::fabs(sample));
+   }
+-  if (!finite) {
+-    std::ranges::fill(frame, 0.0f);
+-    over_periods_ = kPeakPeriods;
+-    silenced_ = true;
+-    applied_ = 0.0f;
+-    return;
+-  }
+   if (peak_limit > 0.0 && peak > static_cast<f32>(peak_limit)) {
+     if (++over_periods_ >= kPeakPeriods) {
+       silenced_ = true;
 diff --git a/src/base/key_chord.cpp b/src/base/key_chord.cpp
 index 33a9a48..4f3d701 100644
 --- a/src/base/key_chord.cpp
@@ -82,7 +111,7 @@ index d181b3e..3a1986a 100644
      {"Numpad1", VirtualKey::kNumpad1},
      {"Numpad2", VirtualKey::kNumpad2},
 diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
-index a066733..0a37430 100644
+index a066733..9839447 100644
 --- a/src/gpu/xenos/command_processor.cpp
 +++ b/src/gpu/xenos/command_processor.cpp
 @@ -11,10 +11,15 @@
@@ -150,7 +179,19 @@ index a066733..0a37430 100644
    for (u32 m = 0; m < count; m++) {
      u32 reg_data = reader->ReadAndSwap<u32>();
      u32 target_index = write_one_reg ? base_index : base_index + m;
-@@ -925,6 +951,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
+@@ -717,6 +743,11 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
+   if (packet & 1) {
+     bool any_pass = (bin_select_ & bin_mask_) != 0;
+     if (!any_pass || opcode == PM4_XE_SWAP) {
++      if (vertex_dump_recording_ && !any_pass &&
++          (opcode == PM4_DRAW_INDX || opcode == PM4_DRAW_INDX_2)) {
++        ++rec_frame_pred_skipped_;
++        ++rec_session_pred_skipped_;
++      }
+       reader->AdvanceRead(count * sizeof(u32));
+       return true;
+     }
+@@ -925,6 +956,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
    }
  
    ++counter_;
@@ -158,18 +199,54 @@ index a066733..0a37430 100644
    return true;
  }
  
-@@ -1320,6 +1347,10 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+@@ -1224,6 +1256,10 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
+   REX_ASSERT(count == 1);
+   u32 initiator = reader->ReadAndSwap<u32>();
+   WriteRegister(std::to_underlying(xenos::Register::VGT_EVENT_INITIATOR), initiator & 0x3F);
++  if (vertex_dump_recording_) {
++    ++rec_frame_zpd_queries_;
++    ++rec_session_zpd_queries_;
++  }
+ 
+   auto fake_sample_count = GetXenosSettings().query_occlusion_fake_sample_count.Get();
+   if (fake_sample_count >= 0) {
+@@ -1315,11 +1351,25 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+ 
+   if (draw_succeeded) {
+     auto viz_query = register_file_->Get<xenos::reg::PA_SC_VIZ_QUERY>();
++    const auto edram_mode = register_file_->Get<xenos::reg::RB_MODECONTROL>().edram_mode;
+     if (!(viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z)) {
++      if (vertex_dump_recording_ && edram_mode == xenos::EDRAMMode::kCopy) {
++        RecordEveryFrameCopyForRecorder();
++      }
+       bool major_mode_explicit =
            xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
        draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                   is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
-+      if (draw_succeeded && vertex_dump_sample_this_frame_) {
++      if (vertex_dump_recording_ && edram_mode != xenos::EDRAMMode::kCopy) {
++        RecordEveryFrameDrawForRecorder(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
++                                        is_indexed ? &index_buffer_info : nullptr, draw_succeeded,
++                                        false);
++      }
++      if (draw_succeeded && vertex_dump_sample_this_frame_ &&
++          edram_mode != xenos::EDRAMMode::kCopy) {
 +        RecordDrawForVertexDump(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
 +                                is_indexed ? &index_buffer_info : nullptr);
 +      }
        if (!draw_succeeded) {
          auto vgt_output_path_cntl = register_file_->Get<xenos::reg::VGT_OUTPUT_PATH_CNTL>();
          auto vgt_hos_cntl = register_file_->Get<xenos::reg::VGT_HOS_CNTL>();
-@@ -1542,4 +1573,915 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader,
+@@ -1334,6 +1384,9 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+             static_cast<u32>(vgt_output_path_cntl.path_select),
+             static_cast<u32>(vgt_hos_cntl.tess_mode), static_cast<u32>(rb_modecontrol.edram_mode));
+       }
++    } else if (vertex_dump_recording_ && edram_mode != xenos::EDRAMMode::kCopy) {
++      RecordEveryFrameDrawForRecorder(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
++                                      is_indexed ? &index_buffer_info : nullptr, false, true);
+     }
+   }
+ 
+@@ -1542,4 +1595,1940 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader,
    return true;
  }
  
@@ -289,6 +366,55 @@ index a066733..0a37430 100644
 +  return std::format("{:.5g}", v);
 +}
 +
++std::string EscapeJsonString(std::string_view s) {
++  std::string out;
++  out.reserve(s.size() + 8);
++  for (char c : s) {
++    if (c == '"' || c == '\\') {
++      out.push_back('\\');
++      out.push_back(c);
++    } else if (c == '\n') {
++      out += "\\n";
++    } else if (c == '\r') {
++      out += "\\r";
++    } else if (static_cast<unsigned char>(c) >= 0x20) {
++      out.push_back(c);
++    }
++  }
++  return out;
++}
++
++u64 HashMix64(u64 h, u64 v) {
++  h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
++  return h;
++}
++
++const char* PassKindName(u8 pass_kind) {
++  switch (pass_kind) {
++    case 1:
++      return "SHADOW_DEPTH";
++    case 2:
++      return "MEMEXPORT";
++    default:
++      return "COLOR";
++  }
++}
++
++std::string FormatPresenceBits16(u32 bits) {
++  std::string s(16, '0');
++  for (int i = 0; i < 16; ++i) {
++    if (bits & (1u << (15 - i))) {
++      s[i] = '1';
++    }
++  }
++  return s;
++}
++
++bool IsDepthLikeTextureFormat(xenos::TextureFormat fmt) {
++  return fmt == xenos::TextureFormat::k_24_8 || fmt == xenos::TextureFormat::k_24_8_FLOAT ||
++         fmt == xenos::TextureFormat::k_32_FLOAT || fmt == xenos::TextureFormat::k_16_FLOAT;
++}
++
 +}  // namespace
 +
 +#ifdef _WIN32
@@ -362,9 +488,760 @@ index a066733..0a37430 100644
 +  vertex_dump_frame_memexport_ranges_.clear();
 +  vertex_dump_memexport_passes_.clear();
 +
++  rec_mesh_tracks_.clear();
++  rec_mesh_tracks_.reserve(512);
++  rec_mesh_flicker_events_.clear();
++  rec_mesh_flicker_events_.reserve(128);
++  rec_shadow_resolves_.clear();
++  rec_shadow_sample_states_.clear();
++  rec_shadow_pass_configs_.clear();
++  rec_shadow_glitch_events_.clear();
++  rec_ps_stats_.clear();
++  rec_shader_glitch_events_.clear();
++  rec_checked_shaders_.clear();
++  rec_frame_depth_resolve_addrs_.clear();
++  rec_frame_dedup_glitches_.clear();
++  rec_frame_all_draws_ = 0;
++  rec_frame_shadow_draws_ = 0;
++  rec_frame_depth_resolves_ = 0;
++  rec_frame_color_resolves_ = 0;
++  rec_frame_failed_draws_ = 0;
++  rec_frame_viz_killed_ = 0;
++  rec_frame_pred_skipped_ = 0;
++  rec_frame_zpd_queries_ = 0;
++  rec_frame_last_depth_base_ = 0;
++  rec_frame_last_depth_fmt_ = 0;
++  rec_session_all_frames_ = 0;
++  rec_session_all_draws_ = 0;
++  rec_session_shadow_draws_ = 0;
++  rec_session_depth_resolves_ = 0;
++  rec_session_mesh_flickers_ = 0;
++  rec_session_failed_draws_ = 0;
++  rec_session_viz_killed_ = 0;
++  rec_session_pred_skipped_ = 0;
++  rec_session_zpd_queries_ = 0;
++  rec_session_shadow_glitches_ = 0;
++  rec_session_shader_glitches_ = 0;
++  rec_shadow_draw_baseline_ = 0;
++  rec_shadow_resolve_baseline_ = 0;
++  rec_shadow_drop_streak_ = 0;
++  rec_shadow_resolve_drop_streak_ = 0;
++  rec_shadow_drop_start_frame_ = 0;
++  rec_shadow_resolve_drop_start_frame_ = 0;
++  rec_jsonl_event_count_ = 0;
++
 +  UpdateVertexDumpHud(true, 0, 0, 0, vertex_dump_session_dir_, "", false);
-+  REXGPU_INFO("[VertexDump] RECORDING STARTED -> {} (press F9 again to stop)",
++  REXGPU_INFO("[VertexDump] RECORDING STARTED (Model + Shader/Shadow + Mesh Flicker) -> {} (press F9 again to stop)",
 +              vertex_dump_summary_path_);
++}
++
++void CommandProcessor::RecordEveryFrameCopyForRecorder() {
++  const xenos::RegisterFile& regs = *register_file_;
++  const auto rb_copy_control = regs.Get<xenos::reg::RB_COPY_CONTROL>();
++  if (rb_copy_control.copy_src_select >= xenos::kMaxColorRenderTargets) {
++    ++rec_frame_depth_resolves_;
++    ++rec_session_depth_resolves_;
++    const u32 dest_base = regs.values[std::to_underlying(xenos::Register::RB_COPY_DEST_BASE)] & ~0x7FFu;
++    const auto dest_info = regs.Get<xenos::reg::RB_COPY_DEST_INFO>();
++    const auto dest_pitch = regs.Get<xenos::reg::RB_COPY_DEST_PITCH>();
++    const auto depth_info = regs.Get<xenos::reg::RB_DEPTH_INFO>();
++    const u32 cur_frame = vertex_dump_swap_count_;
++
++    rec_frame_depth_resolve_addrs_.insert(dest_base);
++    auto& target = rec_shadow_resolves_[dest_base];
++    const bool first_seen = (target.resolve_count == 0);
++    if (first_seen) {
++      target.dest_base = dest_base;
++      target.first_resolved_frame = cur_frame;
++    }
++    target.depth_edram_base = depth_info.depth_base;
++    target.depth_format = static_cast<u32>(depth_info.depth_format);
++    target.copy_dest_format = static_cast<u32>(dest_info.copy_dest_format);
++    target.pitch = dest_pitch.copy_dest_pitch;
++    target.height = dest_pitch.copy_dest_height;
++    target.width = dest_pitch.copy_dest_pitch;
++    target.cleared_depth = (rb_copy_control.depth_clear_enable != 0);
++    target.last_resolved_frame = cur_frame;
++    ++target.resolve_count;
++
++    if ((first_seen || vertex_dump_sample_this_frame_) && rec_jsonl_event_count_ < 4096u) {
++      ++rec_jsonl_event_count_;
++      vertex_dump_jsonl_ += std::format(
++          "{{\"type\":\"shadow_resolve\",\"frame\":{},\"dest_base\":\"0x{:08X}\","
++          "\"depth_edram_base\":{},\"depth_fmt\":\"{}\",\"copy_fmt\":{},\"pitch\":{},\"height\":{},"
++          "\"cleared\":{}}}\n",
++          cur_frame, dest_base, target.depth_edram_base,
++          target.depth_format ? "D24FS8" : "D24S8", target.copy_dest_format, target.pitch,
++          target.height, target.cleared_depth ? "true" : "false");
++    }
++  } else {
++    ++rec_frame_color_resolves_;
++  }
++}
++
++void CommandProcessor::RecordEveryFrameDrawForRecorder(xenos::PrimitiveType prim_type,
++                                                       u32 index_count,
++                                                       const IndexBuffer* index_buffer_info,
++                                                       bool draw_succeeded, bool viz_killed) {
++  const u32 cur_frame = vertex_dump_swap_count_;
++  const u32 draw_idx = rec_frame_all_draws_++;
++  ++rec_session_all_draws_;
++
++  const xenos::RegisterFile& regs = *register_file_;
++  const auto edram_mode = regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode;
++  const u32 color_mask = regs.Get<xenos::reg::RB_COLOR_MASK>().value & 0xFFFFu;
++  const auto depth_ctrl = regs.Get<xenos::reg::RB_DEPTHCONTROL>();
++  const auto depth_info = regs.Get<xenos::reg::RB_DEPTH_INFO>();
++  const auto sc_mode = regs.Get<xenos::reg::PA_SU_SC_MODE_CNTL>();
++  const auto vte_cntl = regs.Get<xenos::reg::PA_CL_VTE_CNTL>();
++  const u64 vs_hash = active_vertex_shader_ ? active_vertex_shader_->GetUcodeDataHash() : 0ull;
++  const u64 ps_hash = active_pixel_shader_ ? active_pixel_shader_->GetUcodeDataHash() : 0ull;
++  const bool memexport_used =
++      active_vertex_shader_ && (active_vertex_shader_->GetMemExportEMWritten() != 0);
++  const bool is_shadow_depth =
++      !memexport_used &&
++      (edram_mode == xenos::EDRAMMode::kDepthOnly ||
++       (color_mask == 0u && (depth_ctrl.z_enable != 0 || depth_ctrl.z_write_enable != 0)));
++  const u8 pass_kind = memexport_used ? 2u : (is_shadow_depth ? 1u : 0u);
++  const u32 ib_addr = index_buffer_info ? index_buffer_info->guest_base : 0u;
++
++  // Grab primary vertex buffer address (first bound vertex fetch slot) for flicker diagnostics.
++  u32 vb0_addr = 0u;
++  if (active_vertex_shader_ && active_vertex_shader_->IsUcodeAnalyzed()) {
++    const auto& cmap = active_vertex_shader_->GetConstantRegisterMap();
++    for (u32 slot = 0; slot < 96u; ++slot) {
++      if (cmap.vertex_fetch_bitmap[slot >> 5] & (1u << (slot & 31))) {
++        vb0_addr = static_cast<u32>(regs.GetVertexFetch(slot).address) << 2;
++        break;
++      }
++    }
++  }
++
++  auto log_shader_glitch = [&](const char* kind, const std::string& detail) {
++    u64 dk = HashMix64(HashMix64(vs_hash, ps_hash), std::hash<std::string_view>{}(kind));
++    if (!rec_frame_dedup_glitches_.insert(dk).second) return;
++    ++rec_session_shader_glitches_;
++    ++vertex_dump_session_anomalies_;
++    if (rec_shader_glitch_events_.size() < 512u) {
++      rec_shader_glitch_events_.push_back({cur_frame, draw_idx, vs_hash, ps_hash, kind, detail});
++    }
++    if (rec_jsonl_event_count_ < 4096u) {
++      ++rec_jsonl_event_count_;
++      vertex_dump_jsonl_ += std::format(
++          "{{\"type\":\"shader_glitch\",\"frame\":{},\"draw\":{},\"kind\":\"{}\","
++          "\"vs\":\"0x{:016X}\",\"ps\":\"0x{:016X}\",\"prim\":{},\"indices\":{},\"detail\":\"{}\"}}\n",
++          cur_frame, draw_idx, kind, vs_hash, ps_hash, static_cast<u32>(prim_type), index_count,
++          EscapeJsonString(detail));
++    }
++  };
++
++  auto log_shadow_glitch = [&](const char* kind, const std::string& detail) {
++    u64 dk = HashMix64(HashMix64(vs_hash, ps_hash), std::hash<std::string_view>{}(kind) ^ 0x5A5A5A5Aull);
++    if (!rec_frame_dedup_glitches_.insert(dk).second) return;
++    ++rec_session_shadow_glitches_;
++    ++vertex_dump_session_anomalies_;
++    if (rec_shadow_glitch_events_.size() < 512u) {
++      rec_shadow_glitch_events_.push_back({cur_frame, draw_idx, vs_hash, ps_hash, kind, detail});
++    }
++    if (rec_jsonl_event_count_ < 4096u) {
++      ++rec_jsonl_event_count_;
++      vertex_dump_jsonl_ += std::format(
++          "{{\"type\":\"shadow_glitch\",\"frame\":{},\"draw\":{},\"kind\":\"{}\","
++          "\"vs\":\"0x{:016X}\",\"ps\":\"0x{:016X}\",\"prim\":{},\"indices\":{},\"detail\":\"{}\"}}\n",
++          cur_frame, draw_idx, kind, vs_hash, ps_hash, static_cast<u32>(prim_type), index_count,
++          EscapeJsonString(detail));
++    }
++  };
++
++  // 1. Viz-query killed draw tracking (meshes culled by Hi-Z / viz query).
++  if (viz_killed) {
++    ++rec_frame_viz_killed_;
++    ++rec_session_viz_killed_;
++    if (index_count > 6u) {
++      u64 dk = HashMix64(HashMix64(vs_hash, ps_hash), index_count ^ 0x712712ull);
++      if (rec_frame_dedup_glitches_.insert(dk).second && rec_mesh_flicker_events_.size() < 512u) {
++        MeshFlickerEvent ev;
++        ev.frame_id = cur_frame;
++        ev.vs_hash = vs_hash;
++        ev.ps_hash = ps_hash;
++        ev.prim_type = static_cast<u32>(prim_type);
++        ev.index_count = index_count;
++        ev.ib = ib_addr;
++        ev.vb0 = vb0_addr;
++        ev.pass_kind = pass_kind;
++        ev.kind = "VIZ_KILLED";
++        ev.detail = "PA_SC_VIZ_QUERY kill_pix_post_hi_z skipped draw";
++        rec_mesh_flicker_events_.push_back(std::move(ev));
++      }
++    }
++    return;
++  }
++
++  // 2. Driver draw failure tracking (IssueDraw returned false -> invisible / dropped mesh!).
++  if (!draw_succeeded) {
++    ++rec_frame_failed_draws_;
++    ++rec_session_failed_draws_;
++    ++vertex_dump_session_anomalies_;
++    const auto path_sel = regs.Get<xenos::reg::VGT_OUTPUT_PATH_CNTL>().path_select;
++    const auto tess_mode = regs.Get<xenos::reg::VGT_HOS_CNTL>().tess_mode;
++    std::string detail = std::format(
++        "IssueDraw failed edram_mode={} path={} tess={} ib=0x{:08X} vb0=0x{:08X}",
++        static_cast<u32>(edram_mode), static_cast<u32>(path_sel), static_cast<u32>(tess_mode),
++        ib_addr, vb0_addr);
++    if (rec_mesh_flicker_events_.size() < 512u) {
++      MeshFlickerEvent ev;
++      ev.frame_id = cur_frame;
++      ev.vs_hash = vs_hash;
++      ev.ps_hash = ps_hash;
++      ev.prim_type = static_cast<u32>(prim_type);
++      ev.index_count = index_count;
++      ev.ib = ib_addr;
++      ev.vb0 = vb0_addr;
++      ev.pass_kind = pass_kind;
++      ev.kind = "DRAW_FAILED";
++      ev.detail = detail;
++      rec_mesh_flicker_events_.push_back(std::move(ev));
++    }
++    if (rec_jsonl_event_count_ < 4096u) {
++      ++rec_jsonl_event_count_;
++      vertex_dump_jsonl_ += std::format(
++          "{{\"type\":\"draw_failed\",\"frame\":{},\"draw\":{},\"pass\":\"{}\","
++          "\"vs\":\"0x{:016X}\",\"ps\":\"0x{:016X}\",\"prim\":{},\"indices\":{},"
++          "\"ib\":\"0x{:08X}\",\"vb0\":\"0x{:08X}\",\"detail\":\"{}\"}}\n",
++          cur_frame, draw_idx, PassKindName(pass_kind), vs_hash, ps_hash,
++          static_cast<u32>(prim_type), index_count, ib_addr, vb0_addr, EscapeJsonString(detail));
++    }
++    return;
++  }
++
++  // 3. Check shader translation errors once per unique VS and PS hash (O(1) cached).
++  auto check_shader_translations = [&](Shader* sh, bool is_ps) {
++    if (!sh) return;
++    const u64 h = sh->GetUcodeDataHash();
++    const u64 cache_key = h ^ (is_ps ? 0x9999AAAA55551111ull : 0x1111222233334444ull);
++    if (!rec_checked_shaders_.insert(cache_key).second) return;
++    u32 err_count = 0;
++    std::string first_err;
++    for (const auto& kv : sh->GetTranslations()) {
++      const auto* tr = kv.second.get();
++      if (!tr || !tr->IsTranslated()) continue;
++      if (!tr->IsValid() || !tr->GetErrors().empty()) {
++        err_count += std::max<u32>(1u, static_cast<u32>(tr->GetErrors().size()));
++        if (first_err.empty()) {
++          if (!tr->GetErrors().empty()) {
++            first_err = std::format("mod=0x{:X} {}", kv.first, tr->GetErrors().front().message);
++          } else {
++            first_err = std::format("mod=0x{:X} invalid_translation", kv.first);
++          }
++        }
++      }
++    }
++    if (err_count > 0) {
++      if (is_ps) {
++        auto& pst = rec_ps_stats_[h];
++        pst.ps_hash = h;
++        pst.translation_error_count += err_count;
++        if (pst.first_error.empty()) pst.first_error = first_err;
++      }
++      log_shader_glitch("SHADER_TRANSLATION_ERR",
++                        std::format("{} 0x{:016X} errs={} {}", is_ps ? "PS" : "VS", h, err_count,
++                                    first_err));
++    }
++  };
++  check_shader_translations(active_vertex_shader_, false);
++  if (!is_shadow_depth) {
++    check_shader_translations(active_pixel_shader_, true);
++  }
++
++  // 4. Null shader checks on real 3D draws.
++  if (index_count > 6u && !memexport_used) {
++    if (!active_vertex_shader_) {
++      log_shader_glitch("SHADER_NULL", "Null active_vertex_shader on draw");
++    } else if (!is_shadow_depth && edram_mode == xenos::EDRAMMode::kColorDepth &&
++               color_mask != 0u && !active_pixel_shader_) {
++      log_shader_glitch("SHADER_NULL",
++                        std::format("Null active_pixel_shader on color draw (mask=0x{:X})", color_mask));
++    }
++  }
++
++  // 5. Shadow/depth-only pass tracking & polygon-offset/Z-scale checks.
++  if (is_shadow_depth && index_count > 6u) {
++    ++rec_frame_shadow_draws_;
++    ++rec_session_shadow_draws_;
++    rec_frame_last_depth_base_ = depth_info.depth_base;
++    rec_frame_last_depth_fmt_ = static_cast<u32>(depth_info.depth_format);
++
++    const bool po_f = (sc_mode.poly_offset_front_enable != 0);
++    const bool po_b = (sc_mode.poly_offset_back_enable != 0);
++    const f32 f_scale = regs.Get<f32>(xenos::Register::PA_SU_POLY_OFFSET_FRONT_SCALE);
++    const f32 f_offset = regs.Get<f32>(xenos::Register::PA_SU_POLY_OFFSET_FRONT_OFFSET);
++    const f32 b_scale = regs.Get<f32>(xenos::Register::PA_SU_POLY_OFFSET_BACK_SCALE);
++    const f32 b_offset = regs.Get<f32>(xenos::Register::PA_SU_POLY_OFFSET_BACK_OFFSET);
++
++    u64 cfg_key = HashMix64(
++        (static_cast<u64>(depth_info.depth_base) << 16) |
++            (static_cast<u64>(depth_info.depth_format) << 4) | (po_f ? 2u : 0u) | (po_b ? 1u : 0u),
++        (static_cast<u64>(std::bit_cast<u32>(f_scale)) << 32) | std::bit_cast<u32>(f_offset));
++    auto& cfg = rec_shadow_pass_configs_[cfg_key];
++    if (cfg.draws == 0) {
++      cfg.depth_base = depth_info.depth_base;
++      cfg.depth_format = static_cast<u32>(depth_info.depth_format);
++      cfg.poly_offset_front = po_f;
++      cfg.poly_offset_back = po_b;
++      cfg.front_scale = f_scale;
++      cfg.front_offset = f_offset;
++      cfg.back_scale = b_scale;
++      cfg.back_offset = b_offset;
++    }
++    ++cfg.draws;
++
++    if ((po_f && (!std::isfinite(f_scale) || !std::isfinite(f_offset) ||
++                  std::fabs(f_scale) > 64.0f || std::fabs(f_offset) > 10000.0f)) ||
++        (po_b && (!std::isfinite(b_scale) || !std::isfinite(b_offset) ||
++                  std::fabs(b_scale) > 64.0f || std::fabs(b_offset) > 10000.0f))) {
++      log_shadow_glitch("SHADOW_BAD_BIAS",
++                        std::format("depth_base={} fmt={} front=({},{}) back=({},{})",
++                                    depth_info.depth_base,
++                                    depth_info.depth_format == xenos::DepthRenderTargetFormat::kD24FS8
++                                        ? "D24FS8"
++                                        : "D24S8",
++                                    FormatFloatOrTag(f_scale), FormatFloatOrTag(f_offset),
++                                    FormatFloatOrTag(b_scale), FormatFloatOrTag(b_offset)));
++    }
++    if (vte_cntl.vport_z_scale_ena) {
++      const f32 zscale = regs.Get<f32>(xenos::Register::PA_CL_VPORT_ZSCALE);
++      if (!std::isfinite(zscale) || zscale == 0.0f) {
++        log_shadow_glitch("SHADOW_ZERO_ZSCALE",
++                          std::format("depth_base={} zscale={}", depth_info.depth_base,
++                                      FormatFloatOrTag(zscale)));
++      }
++    }
++  }
++
++  // 6. Viewport / Scissor / EDRAM surface pitch state glitches on non-trivial 3D draws.
++  if (index_count > 6u && !memexport_used) {
++    if (vte_cntl.vport_x_scale_ena && vte_cntl.vport_y_scale_ena) {
++      const f32 xs = regs.Get<f32>(xenos::Register::PA_CL_VPORT_XSCALE);
++      const f32 ys = regs.Get<f32>(xenos::Register::PA_CL_VPORT_YSCALE);
++      if (!std::isfinite(xs) || !std::isfinite(ys)) {
++        log_shader_glitch("BAD_VIEWPORT",
++                          std::format("xscale={} yscale={}", FormatFloatOrTag(xs), FormatFloatOrTag(ys)));
++      } else if (xs == 0.0f || ys == 0.0f) {
++        log_shader_glitch("ZERO_VIEWPORT", std::format("xscale={:.3f} yscale={:.3f}", xs, ys));
++      }
++    }
++    const auto wsc_tl = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_TL>();
++    const auto wsc_br = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_BR>();
++    if (wsc_tl.tl_x >= wsc_br.br_x || wsc_tl.tl_y >= wsc_br.br_y) {
++      log_shader_glitch("EMPTY_SCISSOR",
++                        std::format("win_scissor=[{},{}..{},{}]", wsc_tl.tl_x, wsc_tl.tl_y,
++                                    wsc_br.br_x, wsc_br.br_y));
++    }
++    const auto surf_info = regs.Get<xenos::reg::RB_SURFACE_INFO>();
++    if (surf_info.surface_pitch == 0u &&
++        (color_mask != 0u || depth_ctrl.z_enable != 0 || depth_ctrl.z_write_enable != 0)) {
++      log_shader_glitch("BAD_SURFACE_PITCH", "RB_SURFACE_INFO.surface_pitch == 0 on active draw");
++    }
++  }
++
++  // 7. Update per-PS stats & inspect PS texture / shadow-map bindings.
++  if (active_pixel_shader_ && !is_shadow_depth && !memexport_used) {
++    auto& pst = rec_ps_stats_[ps_hash];
++    if (pst.draws == 0) {
++      pst.ps_hash = ps_hash;
++      if (active_pixel_shader_->IsUcodeAnalyzed()) {
++        pst.tex_binding_count = static_cast<u32>(active_pixel_shader_->GetTextureBindings().size());
++        pst.kills_pixels = active_pixel_shader_->DoesKillPixels();
++        pst.writes_depth = active_pixel_shader_->IsDepthWritten();
++      }
++    }
++    ++pst.draws;
++
++    // Inspect texture fetches on sampled frames, first 4 draws of this PS, or every frame if PS samples a shadow map!
++    const bool inspect_tex =
++        active_pixel_shader_->IsUcodeAnalyzed() &&
++        (vertex_dump_sample_this_frame_ || pst.draws <= 4u || pst.samples_shadow_map);
++    if (inspect_tex) {
++      u32 checked_slot_mask = 0u;
++      for (const auto& tb : active_pixel_shader_->GetTextureBindings()) {
++        const u32 slot = tb.fetch_constant & 31u;
++        if (checked_slot_mask & (1u << slot)) continue;
++        checked_slot_mask |= (1u << slot);
++
++        const xenos::TextureFetch tf = regs.GetTextureFetch(slot);
++        if (tf.type != xenos::FetchConstantType::kTexture) {
++          ++pst.bad_tex_draws;
++          log_shader_glitch("BAD_TEX_FETCH",
++                            std::format("PS slot={} type={} raw0=0x{:08X} raw1=0x{:08X}", slot,
++                                        static_cast<u32>(tf.type), tf.dword_0, tf.dword_1));
++          continue;
++        }
++        const u32 tex_addr = static_cast<u32>(tf.base_address) << 12;
++        if (tex_addr == 0u) {
++          ++pst.null_tex_draws;
++          log_shader_glitch("NULL_TEX_ADDR",
++                            std::format("PS slot={} base_address=0 fmt={} dim={}", slot,
++                                        static_cast<u32>(tf.format), static_cast<u32>(tf.dimension)));
++          continue;
++        }
++
++        // Check if this texture fetch samples a known resolved shadow/depth target!
++        auto s_it = rec_shadow_resolves_.find(tex_addr);
++        const bool matches_shadow_target = (s_it != rec_shadow_resolves_.end());
++        if (matches_shadow_target || IsDepthLikeTextureFormat(tf.format)) {
++          pst.samples_shadow_map = true;
++          if (matches_shadow_target) {
++            const auto& sr = s_it->second;
++            const bool resolved_this_frame =
++                (rec_frame_depth_resolve_addrs_.find(tex_addr) != rec_frame_depth_resolve_addrs_.end());
++            u64 pair_key = HashMix64(ps_hash, tex_addr);
++            auto& rstate = rec_shadow_sample_states_[pair_key];
++            if (rstate.last_frame_counted != cur_frame) {
++              rstate.last_frame_counted = cur_frame;
++              if (resolved_this_frame) {
++                ++rstate.resolved_before_read_frames;
++              } else {
++                ++rstate.stale_read_frames;
++                // Only flag stale map if this shadow map is normally resolved before reading (>= 3 frames)!
++                if (rstate.resolved_before_read_frames >= 3u) {
++                  ++pst.shadow_glitch_draws;
++                  log_shadow_glitch(
++                      "SHADOW_STALE_MAP",
++                      std::format("PS slot={} sampled shadow 0x{:08X} before resolve (last_resolved_f={})",
++                                  slot, tex_addr, sr.last_resolved_frame));
++                }
++              }
++            }
++            // Check depth format mismatch (D24FS8 float depth sampled as D24S8 unorm, or vice versa).
++            if (sr.depth_format == 1u && tf.format == xenos::TextureFormat::k_24_8) {
++              ++pst.shadow_glitch_draws;
++              log_shadow_glitch(
++                  "SHADOW_FMT_MISMATCH",
++                  std::format("PS slot={} addr=0x{:08X} resolved D24FS8 but sampled as k_24_8 (unorm)",
++                              slot, tex_addr));
++            } else if (sr.depth_format == 0u && tf.format == xenos::TextureFormat::k_24_8_FLOAT) {
++              ++pst.shadow_glitch_draws;
++              log_shadow_glitch(
++                  "SHADOW_FMT_MISMATCH",
++                  std::format("PS slot={} addr=0x{:08X} resolved D24S8 but sampled as k_24_8_FLOAT",
++                              slot, tex_addr));
++            }
++          }
++        }
++      }
++    }
++  }
++
++  // 8. Every-frame Mesh Pop-In/Out (Flicker) Tracking for static 3D draws (index_count > 6).
++  //    Exclude ephemeral particle quad lists (prim=13) and dynamic car trail strips so
++  //    genuine static mesh pop-ins/outs are not drowned out by normal particle churn.
++  const bool is_ephemeral_fx =
++      (prim_type == xenos::PrimitiveType::kQuadList) ||
++      (vs_hash == 0x5F6EB3BC96CE8FC0ULL);
++  if (index_count > 6u && !is_ephemeral_fx) {
++    u64 sig = HashMix64(vs_hash, ps_hash);
++    sig = HashMix64(sig, (static_cast<u64>(prim_type) << 32) | index_count);
++    sig = HashMix64(sig, pass_kind);
++    auto it = rec_mesh_tracks_.find(sig);
++    if (it == rec_mesh_tracks_.end()) {
++      if (rec_mesh_tracks_.size() < 4096u) {
++        MeshTrackState st;
++        st.vs_hash = vs_hash;
++        st.ps_hash = ps_hash;
++        st.prim_type = static_cast<u32>(prim_type);
++        st.index_count = index_count;
++        st.pass_kind = pass_kind;
++        st.first_seen_frame = cur_frame;
++        st.last_seen_frame = cur_frame;
++        st.cur_count = 1u;
++        st.cur_ib = ib_addr;
++        st.cur_vb0 = vb0_addr;
++        rec_mesh_tracks_.emplace(sig, st);
++      }
++    } else {
++      auto& st = it->second;
++      ++st.cur_count;
++      st.cur_ib = ib_addr;
++      st.cur_vb0 = vb0_addr;
++    }
++  }
++}
++
++void CommandProcessor::FinalizeEveryFrameRecorderStats() {
++  const u32 cur_frame = vertex_dump_swap_count_;
++  ++rec_session_all_frames_;
++
++  // 1. Detect scene transitions vs genuine individual mesh popping/flickering.
++  u32 prev_present_meshes = 0u;
++  u32 vanished_this_frame = 0u;
++  u32 reappeared_this_frame = 0u;
++  for (const auto& kv : rec_mesh_tracks_) {
++    const auto& st = kv.second;
++    if (st.prev_count > 0u) {
++      ++prev_present_meshes;
++      if (st.cur_count == 0u) {
++        ++vanished_this_frame;
++      }
++    } else if (st.cur_count > 0u && st.absent_streak >= 1u && st.absent_streak <= 6u &&
++               st.steady_present_streak >= 3u) {
++      ++reappeared_this_frame;
++    }
++  }
++  const bool is_scene_cut =
++      (reappeared_this_frame > 18u) ||
++      (prev_present_meshes >= 12u && vanished_this_frame * 2u > prev_present_meshes);
++
++  for (auto& kv : rec_mesh_tracks_) {
++    auto& st = kv.second;
++    const u32 c = st.cur_count;
++    st.presence_bits = (st.presence_bits << 1) | (c > 0u ? 1u : 0u);
++
++    if (c > 0u) {
++      ++st.total_present_frames;
++      if (!is_scene_cut && st.absent_streak >= 1u && st.absent_streak <= 6u &&
++          st.steady_present_streak >= 3u) {
++        // Mesh was steadily visible, vanished for 1..6 frames, and popped back into existence!
++        ++st.pop_flicker_count;
++        ++rec_session_mesh_flickers_;
++        ++vertex_dump_session_anomalies_;
++        std::string detail = std::format(
++            "pop_out f{}..f{} ({}f) pass={} prev={} cur={} ib=0x{:08X}->0x{:08X} vb0=0x{:08X}->0x{:08X} bits={}",
++            st.vanished_frame, cur_frame, st.absent_streak, PassKindName(st.pass_kind),
++            st.prev_count, c, st.last_ib, st.cur_ib, st.last_vb0, st.cur_vb0,
++            FormatPresenceBits16(st.presence_bits));
++        if (rec_mesh_flicker_events_.size() < 512u) {
++          MeshFlickerEvent ev;
++          ev.frame_id = cur_frame;
++          ev.vanished_frame = st.vanished_frame;
++          ev.absent_frames = st.absent_streak;
++          ev.vs_hash = st.vs_hash;
++          ev.ps_hash = st.ps_hash;
++          ev.prim_type = st.prim_type;
++          ev.index_count = st.index_count;
++          ev.prev_count = st.prev_count;
++          ev.dip_count = 0u;
++          ev.cur_count = c;
++          ev.ib = st.cur_ib;
++          ev.vb0 = st.cur_vb0;
++          ev.presence_bits = st.presence_bits;
++          ev.pass_kind = st.pass_kind;
++          ev.kind = "MESH_POP_FLICKER";
++          ev.detail = detail;
++          rec_mesh_flicker_events_.push_back(std::move(ev));
++        }
++        if (rec_jsonl_event_count_ < 4096u) {
++          ++rec_jsonl_event_count_;
++          vertex_dump_jsonl_ += std::format(
++              "{{\"type\":\"mesh_flicker\",\"kind\":\"MESH_POP_FLICKER\",\"frame\":{},\"vanished_frame\":{},"
++              "\"absent_frames\":{},\"pass\":\"{}\",\"vs\":\"0x{:016X}\",\"ps\":\"0x{:016X}\","
++              "\"prim\":{},\"indices\":{},\"prev_count\":{},\"cur_count\":{},"
++              "\"ib\":\"0x{:08X}\",\"vb0\":\"0x{:08X}\",\"presence_bits\":\"{}\"}}\n",
++              cur_frame, st.vanished_frame, st.absent_streak, PassKindName(st.pass_kind),
++              st.vs_hash, st.ps_hash, st.prim_type, st.index_count, st.prev_count, c, st.cur_ib,
++              st.cur_vb0, FormatPresenceBits16(st.presence_bits));
++        }
++        st.absent_streak = 0u;
++        st.dip_streak = 0u;
++      } else if (!is_scene_cut && st.dip_streak >= 1u && st.dip_streak <= 4u &&
++                 st.steady_count >= 2u && c >= st.steady_count) {
++        // One or more instances of a multi-instance mesh (cars, wheels, props) popped out for 1..4 frames!
++        ++st.count_flicker_count;
++        ++rec_session_mesh_flickers_;
++        ++vertex_dump_session_anomalies_;
++        std::string detail = std::format(
++            "inst_dip f{}..f{} ({}f) pass={} steady={} dip={} cur={} ib=0x{:08X} vb0=0x{:08X}",
++            st.dipped_frame, cur_frame, st.dip_streak, PassKindName(st.pass_kind),
++            st.steady_count, st.dipped_min_count, c, st.cur_ib, st.cur_vb0);
++        if (rec_mesh_flicker_events_.size() < 512u) {
++          MeshFlickerEvent ev;
++          ev.frame_id = cur_frame;
++          ev.vanished_frame = st.dipped_frame;
++          ev.absent_frames = st.dip_streak;
++          ev.vs_hash = st.vs_hash;
++          ev.ps_hash = st.ps_hash;
++          ev.prim_type = st.prim_type;
++          ev.index_count = st.index_count;
++          ev.prev_count = st.steady_count;
++          ev.dip_count = st.dipped_min_count;
++          ev.cur_count = c;
++          ev.ib = st.cur_ib;
++          ev.vb0 = st.cur_vb0;
++          ev.presence_bits = st.presence_bits;
++          ev.pass_kind = st.pass_kind;
++          ev.kind = "MESH_COUNT_FLICKER";
++          ev.detail = detail;
++          rec_mesh_flicker_events_.push_back(std::move(ev));
++        }
++        if (rec_jsonl_event_count_ < 4096u) {
++          ++rec_jsonl_event_count_;
++          vertex_dump_jsonl_ += std::format(
++              "{{\"type\":\"mesh_flicker\",\"kind\":\"MESH_COUNT_FLICKER\",\"frame\":{},\"dipped_frame\":{},"
++              "\"dip_frames\":{},\"pass\":\"{}\",\"vs\":\"0x{:016X}\",\"ps\":\"0x{:016X}\","
++              "\"prim\":{},\"indices\":{},\"steady_count\":{},\"dip_count\":{},\"cur_count\":{},"
++              "\"ib\":\"0x{:08X}\",\"vb0\":\"0x{:08X}\"}}\n",
++              cur_frame, st.dipped_frame, st.dip_streak, PassKindName(st.pass_kind), st.vs_hash,
++              st.ps_hash, st.prim_type, st.index_count, st.steady_count, st.dipped_min_count, c,
++              st.cur_ib, st.cur_vb0);
++        }
++        st.dip_streak = 0u;
++      } else if (st.steady_count >= 2u && c < st.steady_count) {
++        if (st.dip_streak == 0u) {
++          st.dipped_frame = cur_frame;
++          st.dipped_min_count = c;
++        } else {
++          st.dipped_min_count = std::min(st.dipped_min_count, c);
++        }
++        ++st.dip_streak;
++        if (st.dip_streak > 4u) {
++          // Permanent instance count change (e.g. a car drove out of frustum), adopt new steady count.
++          st.steady_count = c;
++          st.steady_count_streak = 1u;
++          st.dip_streak = 0u;
++        }
++      } else {
++        st.dip_streak = 0u;
++        if (c == st.prev_count) {
++          ++st.steady_count_streak;
++          if (st.steady_count_streak >= 4u) {
++            st.steady_count = c;
++          }
++        } else {
++          st.steady_count_streak = 1u;
++          if (st.steady_count == 0u) st.steady_count = c;
++        }
++      }
++
++      if (st.absent_streak > 0u) {
++        st.absent_streak = 0u;
++        st.steady_present_streak = 1u;
++      } else {
++        ++st.steady_present_streak;
++      }
++      st.prev_count = c;
++      st.last_seen_frame = cur_frame;
++      st.last_ib = st.cur_ib;
++      st.last_vb0 = st.cur_vb0;
++    } else {
++      if (st.absent_streak == 0u && st.prev_count > 0u) {
++        st.vanished_frame = cur_frame;
++      }
++      ++st.absent_streak;
++      if (st.absent_streak > 6u) {
++        st.steady_present_streak = 0u;
++        st.steady_count = 0u;
++        st.steady_count_streak = 0u;
++        st.dip_streak = 0u;
++        st.prev_count = 0u;
++      }
++    }
++    st.cur_count = 0u;
++  }
++
++  // 2. Shadow pass & shadow resolve drop/flicker detection across consecutive frames.
++  if (rec_session_all_frames_ <= 5u) {
++    rec_shadow_draw_baseline_ = std::max(rec_shadow_draw_baseline_, rec_frame_shadow_draws_);
++    rec_shadow_resolve_baseline_ = std::max(rec_shadow_resolve_baseline_, rec_frame_depth_resolves_);
++  } else if (!is_scene_cut) {
++    if (rec_shadow_draw_baseline_ >= 4u &&
++        rec_frame_shadow_draws_ * 2u < rec_shadow_draw_baseline_) {
++      if (rec_shadow_drop_streak_ == 0u) rec_shadow_drop_start_frame_ = cur_frame;
++      ++rec_shadow_drop_streak_;
++      if (rec_shadow_drop_streak_ > 6u) {
++        // Scene genuinely has fewer shadow casters now; smoothly lower baseline.
++        rec_shadow_draw_baseline_ = rec_frame_shadow_draws_;
++        rec_shadow_drop_streak_ = 0u;
++      }
++    } else {
++      if (rec_shadow_drop_streak_ >= 1u && rec_shadow_drop_streak_ <= 6u) {
++        ++rec_session_shadow_glitches_;
++        ++vertex_dump_session_anomalies_;
++        std::string detail = std::format(
++            "shadow draws dropped f{}..f{} ({}f) baseline={} recovered={} depth_base={} fmt={}",
++            rec_shadow_drop_start_frame_, cur_frame, rec_shadow_drop_streak_,
++            rec_shadow_draw_baseline_, rec_frame_shadow_draws_, rec_frame_last_depth_base_,
++            rec_frame_last_depth_fmt_ ? "D24FS8" : "D24S8");
++        if (rec_shadow_glitch_events_.size() < 512u) {
++          rec_shadow_glitch_events_.push_back(
++              {cur_frame, 0u, 0ull, 0ull, "SHADOW_PASS_DROP", detail});
++        }
++        if (rec_jsonl_event_count_ < 4096u) {
++          ++rec_jsonl_event_count_;
++          vertex_dump_jsonl_ += std::format(
++              "{{\"type\":\"shadow_glitch\",\"frame\":{},\"kind\":\"SHADOW_PASS_DROP\","
++              "\"drop_start_frame\":{},\"drop_frames\":{},\"baseline\":{},\"recovered\":{},"
++              "\"detail\":\"{}\"}}\n",
++              cur_frame, rec_shadow_drop_start_frame_, rec_shadow_drop_streak_,
++              rec_shadow_draw_baseline_, rec_frame_shadow_draws_, EscapeJsonString(detail));
++        }
++      }
++      rec_shadow_drop_streak_ = 0u;
++      if (rec_frame_shadow_draws_ > 0u) {
++        rec_shadow_draw_baseline_ = (rec_shadow_draw_baseline_ * 7u + rec_frame_shadow_draws_) / 8u;
++      }
++    }
++
++    if (rec_shadow_resolve_baseline_ >= 1u && rec_frame_depth_resolves_ == 0u) {
++      if (rec_shadow_resolve_drop_streak_ == 0u) rec_shadow_resolve_drop_start_frame_ = cur_frame;
++      ++rec_shadow_resolve_drop_streak_;
++      if (rec_shadow_resolve_drop_streak_ > 6u) {
++        rec_shadow_resolve_baseline_ = 0u;
++        rec_shadow_resolve_drop_streak_ = 0u;
++      }
++    } else {
++      if (rec_shadow_resolve_drop_streak_ >= 1u && rec_shadow_resolve_drop_streak_ <= 6u) {
++        ++rec_session_shadow_glitches_;
++        ++vertex_dump_session_anomalies_;
++        std::string detail = std::format(
++            "depth/shadow resolve missing f{}..f{} ({}f) baseline={} recovered={}",
++            rec_shadow_resolve_drop_start_frame_, cur_frame, rec_shadow_resolve_drop_streak_,
++            rec_shadow_resolve_baseline_, rec_frame_depth_resolves_);
++        if (rec_shadow_glitch_events_.size() < 512u) {
++          rec_shadow_glitch_events_.push_back(
++              {cur_frame, 0u, 0ull, 0ull, "SHADOW_RESOLVE_DROP", detail});
++        }
++        if (rec_jsonl_event_count_ < 4096u) {
++          ++rec_jsonl_event_count_;
++          vertex_dump_jsonl_ += std::format(
++              "{{\"type\":\"shadow_glitch\",\"frame\":{},\"kind\":\"SHADOW_RESOLVE_DROP\","
++              "\"drop_start_frame\":{},\"drop_frames\":{},\"baseline\":{},\"recovered\":{}}}\n",
++              cur_frame, rec_shadow_resolve_drop_start_frame_, rec_shadow_resolve_drop_streak_,
++              rec_shadow_resolve_baseline_, rec_frame_depth_resolves_);
++        }
++      }
++      rec_shadow_resolve_drop_streak_ = 0u;
++      if (rec_frame_depth_resolves_ > 0u) {
++        rec_shadow_resolve_baseline_ =
++            std::max<u32>(1u, (rec_shadow_resolve_baseline_ * 7u + rec_frame_depth_resolves_) / 8u);
++      }
++    }
++  }
++
++  // Flush buffered JSONL periodically so long recordings stay low-memory and crash-safe.
++  if (vertex_dump_jsonl_.size() >= 16384u) {
++    std::ofstream jf(vertex_dump_jsonl_path_, std::ios::out | std::ios::app);
++    if (jf.is_open()) {
++      jf << vertex_dump_jsonl_;
++    }
++    vertex_dump_jsonl_.clear();
++  }
++
++  // Update live HUD every 8 frames (or whenever anomalies changed) so counters stay live at 120 FPS!
++  if ((rec_session_all_frames_ & 7u) == 0u || rec_frame_failed_draws_ > 0u) {
++    UpdateVertexDumpHud(true, rec_session_all_frames_, rec_session_all_draws_,
++                        vertex_dump_session_anomalies_, vertex_dump_session_dir_, "", false);
++  }
++
++  // Reset per-frame accumulators.
++  rec_frame_depth_resolve_addrs_.clear();
++  rec_frame_dedup_glitches_.clear();
++  rec_frame_all_draws_ = 0u;
++  rec_frame_shadow_draws_ = 0u;
++  rec_frame_depth_resolves_ = 0u;
++  rec_frame_color_resolves_ = 0u;
++  rec_frame_failed_draws_ = 0u;
++  rec_frame_viz_killed_ = 0u;
++  rec_frame_pred_skipped_ = 0u;
++  rec_frame_zpd_queries_ = 0u;
 +}
 +
 +void CommandProcessor::FinishVertexDumpSampleFrame() {
@@ -376,13 +1253,21 @@ index a066733..0a37430 100644
 +    vertex_dump_jsonl_.clear();
 +  }
 +  ++vertex_dump_session_frames_;
-+  UpdateVertexDumpHud(true, vertex_dump_session_frames_, vertex_dump_session_draws_,
++  UpdateVertexDumpHud(true, std::max(rec_session_all_frames_, vertex_dump_session_frames_),
++                      std::max(rec_session_all_draws_, vertex_dump_session_draws_),
 +                      vertex_dump_session_anomalies_, vertex_dump_session_dir_, "", false);
 +}
 +
 +void CommandProcessor::StopVertexDumpSession() {
 +  if (vertex_dump_sample_this_frame_ && vertex_dump_draw_index_ > 0) {
 +    FinishVertexDumpSampleFrame();
++  }
++  if (!vertex_dump_jsonl_.empty()) {
++    std::ofstream jf(vertex_dump_jsonl_path_, std::ios::out | std::ios::app);
++    if (jf.is_open()) {
++      jf << vertex_dump_jsonl_;
++    }
++    vertex_dump_jsonl_.clear();
 +  }
 +  vertex_dump_recording_ = false;
 +  vertex_dump_sample_this_frame_ = false;
@@ -441,14 +1326,21 @@ index a066733..0a37430 100644
 +    std::ofstream sf(vertex_dump_summary_path_, std::ios::out | std::ios::trunc);
 +    if (sf.is_open()) {
 +      sf << std::format(
-+          "=== Joy Ride Turbo Model / Vertex Glitch Recording Summary ===\n"
-+          "Graphics API: {}  |  Resolution Scale: {}x{}  |  MemExport GPU Readback: ENABLED (sampled frames)\n"
-+          "Duration: {:.2f}s  |  Total swaps: {} (~{:.1f} FPS)  |  Frames sampled: {}\n"
-+          "Total draws recorded: {}  |  Unique VS: {}  |  Flagged anomalous draws: {}\n"
++          "=== Joy Ride Turbo Model / Shader / Shadow / Mesh Flicker Recording Summary ===\n"
++          "Graphics API: {}  |  Resolution Scale: {}x{}  |  MemExport GPU Readback: {}\n"
++          "Duration: {:.2f}s  |  Total swaps: {} (~{:.1f} FPS)  |  Frames tracked (every-frame): {}  |  Deep-sampled frames: {}\n"
++          "Total draws (every-frame): {}  |  Sampled draws: {}  |  Unique VS: {}  |  Unique PS: {}\n"
++          "Anomalies total: {}  (Mesh flickers: {} | Failed draws: {} | Shadow glitches: {} | Shader/Tex glitches: {})\n"
++          "Shadow draws: {}  |  Depth/Shadow resolves: {}  |  VizKilled: {}  |  PredSkipped: {}  |  ZPD queries: {}\n"
 +          "Full JSONL: {}\n\n",
-+          backend_name, res_x, res_y, elapsed_sec, total_swaps, avg_fps,
-+          vertex_dump_session_frames_, vertex_dump_session_draws_, shader_list.size(),
-+          vertex_dump_session_anomalies_, vertex_dump_jsonl_path_);
++          backend_name, res_x, res_y,
++          GetXenosSettings().readback_memexport.Get() ? "ENABLED" : "DISABLED", elapsed_sec,
++          total_swaps, avg_fps, rec_session_all_frames_, vertex_dump_session_frames_,
++          rec_session_all_draws_, vertex_dump_session_draws_, shader_list.size(),
++          rec_ps_stats_.size(), vertex_dump_session_anomalies_, rec_session_mesh_flickers_,
++          rec_session_failed_draws_, rec_session_shadow_glitches_, rec_session_shader_glitches_,
++          rec_session_shadow_draws_, rec_session_depth_resolves_, rec_session_viz_killed_,
++          rec_session_pred_skipped_, rec_session_zpd_queries_, vertex_dump_jsonl_path_);
 +
 +      sf << "=== Section 1: Per-Shader Breakdown (All Unique Vertex Shaders) ===\n";
 +      for (const VertexDumpShaderStats* st : shader_list) {
@@ -494,26 +1386,178 @@ index a066733..0a37430 100644
 +            e.bad_dst_count, e.bad_const_count, e.huge_ndc_verts, e.max_edge_ndc, e.ndc_min[0],
 +            e.ndc_max[0], e.ndc_min[1], e.ndc_max[1], e.sample_detail);
 +      }
++
++      // Section 4: Every-Frame Mesh Pop-In / Pop-Out (Flicker) & Dropped/Skipped Draw Report.
++      sf << "\n=== Section 4: Mesh Pop-In / Pop-Out (Flicker) & Dropped/Skipped Draws ===\n";
++      sf << std::format(
++          "  Totals: pop_and_count_flickers={}  draw_failed={}  viz_killed={}  pred_skipped={}  "
++          "zpd_queries={}  tracked_unique_meshes={}\n",
++          rec_session_mesh_flickers_, rec_session_failed_draws_, rec_session_viz_killed_,
++          rec_session_pred_skipped_, rec_session_zpd_queries_, rec_mesh_tracks_.size());
++
++      std::vector<const MeshTrackState*> flickering_meshes;
++      for (const auto& kv : rec_mesh_tracks_) {
++        if (kv.second.pop_flicker_count > 0 || kv.second.count_flicker_count > 0) {
++          flickering_meshes.push_back(&kv.second);
++        }
++      }
++      std::sort(flickering_meshes.begin(), flickering_meshes.end(),
++                [](const MeshTrackState* a, const MeshTrackState* b) {
++                  const u32 ta = a->pop_flicker_count * 4u + a->count_flicker_count;
++                  const u32 tb = b->pop_flicker_count * 4u + b->count_flicker_count;
++                  if (ta != tb) return ta > tb;
++                  return a->total_present_frames > b->total_present_frames;
++                });
++      sf << "  Top Flickering Mesh Signatures:\n";
++      if (flickering_meshes.empty()) {
++        sf << "    (no mesh pop-in/out flickers detected)\n";
++      } else {
++        const size_t flim = std::min<size_t>(flickering_meshes.size(), 40);
++        for (size_t i = 0; i < flim; ++i) {
++          const auto* m = flickering_meshes[i];
++          sf << std::format(
++              "    pass={:<12s} popFlickers={:3d} cntFlickers={:3d} seenFrames={:4d}  "
++              "vs=0x{:016X} ps=0x{:016X} prim={} idx={:5d} ib=0x{:08X} vb0=0x{:08X} bits={}\n",
++              PassKindName(m->pass_kind), m->pop_flicker_count, m->count_flicker_count,
++              m->total_present_frames, m->vs_hash, m->ps_hash, m->prim_type, m->index_count,
++              m->last_ib, m->last_vb0, FormatPresenceBits16(m->presence_bits));
++        }
++      }
++      sf << "  Timeline of Mesh Flicker / Failed / VizKilled Events (first 60):\n";
++      if (rec_mesh_flicker_events_.empty()) {
++        sf << "    (none)\n";
++      } else {
++        const size_t elim = std::min<size_t>(rec_mesh_flicker_events_.size(), 60);
++        for (size_t i = 0; i < elim; ++i) {
++          const auto& ev = rec_mesh_flicker_events_[i];
++          sf << std::format(
++              "    frame={:5d} kind={:<18s} pass={:<12s} vs=0x{:016X} ps=0x{:016X} prim={} idx={:5d} {}\n",
++              ev.frame_id, ev.kind, PassKindName(ev.pass_kind), ev.vs_hash, ev.ps_hash,
++              ev.prim_type, ev.index_count, ev.detail);
++        }
++      }
++
++      // Section 5: Shadow Passes, Depth Resolves & Shadow Glitches.
++      sf << "\n=== Section 5: Shadow Passes, Depth Resolves & Shadow Glitches ===\n";
++      sf << std::format(
++          "  Totals: shadow_draws={}  depth_resolves={}  shadow_glitches={}\n",
++          rec_session_shadow_draws_, rec_session_depth_resolves_, rec_session_shadow_glitches_);
++      sf << "  Depth / Shadow Resolve Targets:\n";
++      if (rec_shadow_resolves_.empty()) {
++        sf << "    (none recorded)\n";
++      } else {
++        for (const auto& kv : rec_shadow_resolves_) {
++          const auto& sr = kv.second;
++          sf << std::format(
++              "    dest=0x{:08X} resolves={:5d} depth_edram_base={:4d} depth_fmt={:<6s} "
++              "copy_fmt={:2d} pitch={} height={} cleared={} frames=[{}..{}]\n",
++              sr.dest_base, sr.resolve_count, sr.depth_edram_base,
++              sr.depth_format ? "D24FS8" : "D24S8", sr.copy_dest_format, sr.pitch, sr.height,
++              sr.cleared_depth ? "yes" : "no", sr.first_resolved_frame, sr.last_resolved_frame);
++        }
++      }
++      sf << "  Shadow Pass Depth-Bias / Polygon-Offset Configurations:\n";
++      if (rec_shadow_pass_configs_.empty()) {
++        sf << "    (none recorded)\n";
++      } else {
++        for (const auto& kv : rec_shadow_pass_configs_) {
++          const auto& cfg = kv.second;
++          sf << std::format(
++              "    depth_base={:4d} fmt={:<6s} draws={:5d} polyOffF={}({:.3g},{:.3g}) "
++              "polyOffB={}({:.3g},{:.3g})\n",
++              cfg.depth_base, cfg.depth_format ? "D24FS8" : "D24S8", cfg.draws,
++              cfg.poly_offset_front ? 1 : 0, SafeJsonFloat(cfg.front_scale),
++              SafeJsonFloat(cfg.front_offset), cfg.poly_offset_back ? 1 : 0,
++              SafeJsonFloat(cfg.back_scale), SafeJsonFloat(cfg.back_offset));
++        }
++      }
++      sf << "  Shadow Glitch Events (first 60):\n";
++      if (rec_shadow_glitch_events_.empty()) {
++        sf << "    (none detected)\n";
++      } else {
++        const size_t slim = std::min<size_t>(rec_shadow_glitch_events_.size(), 60);
++        for (size_t i = 0; i < slim; ++i) {
++          const auto& ev = rec_shadow_glitch_events_[i];
++          sf << std::format(
++              "    frame={:5d} draw={:4d} kind={:<20s} vs=0x{:016X} ps=0x{:016X} {}\n",
++              ev.frame_id, ev.draw_idx, ev.kind, ev.vs_hash, ev.ps_hash, ev.detail);
++        }
++      }
++
++      // Section 6: Pixel Shader Breakdown & Shader / Texture / State Glitches.
++      sf << "\n=== Section 6: Pixel Shader Breakdown & Shader / Texture / State Glitches ===\n";
++      std::vector<const PsShaderStats*> ps_list;
++      ps_list.reserve(rec_ps_stats_.size());
++      for (const auto& kv : rec_ps_stats_) {
++        ps_list.push_back(&kv.second);
++      }
++      std::sort(ps_list.begin(), ps_list.end(),
++                [](const PsShaderStats* a, const PsShaderStats* b) {
++                  const u32 ea = a->translation_error_count + a->bad_const_draws + a->bad_tex_draws +
++                                 a->null_tex_draws + a->shadow_glitch_draws;
++                  const u32 eb = b->translation_error_count + b->bad_const_draws + b->bad_tex_draws +
++                                 b->null_tex_draws + b->shadow_glitch_draws;
++                  if (ea != eb) return ea > eb;
++                  return a->draws > b->draws;
++                });
++      const size_t pslim = std::min<size_t>(ps_list.size(), 64);
++      for (size_t i = 0; i < pslim; ++i) {
++        const auto* ps = ps_list[i];
++        sf << std::format(
++            "  ps=0x{:016X}  draws={:6d}  tex={}  shadowSampler={}  killPix={}  writeZ={}  "
++            "trErr={} badC={} badTex={} nullTex={} shadowErr={}  {}\n",
++            ps->ps_hash, ps->draws, ps->tex_binding_count, ps->samples_shadow_map ? "YES" : "no ",
++            ps->kills_pixels ? 1 : 0, ps->writes_depth ? 1 : 0, ps->translation_error_count,
++            ps->bad_const_draws, ps->bad_tex_draws, ps->null_tex_draws, ps->shadow_glitch_draws,
++            ps->first_error);
++      }
++      sf << "  Shader / Texture / State Glitch Events (first 60):\n";
++      if (rec_shader_glitch_events_.empty()) {
++        sf << "    (none detected)\n";
++      } else {
++        const size_t glim = std::min<size_t>(rec_shader_glitch_events_.size(), 60);
++        for (size_t i = 0; i < glim; ++i) {
++          const auto& ev = rec_shader_glitch_events_[i];
++          sf << std::format(
++              "    frame={:5d} draw={:4d} kind={:<22s} vs=0x{:016X} ps=0x{:016X} {}\n",
++              ev.frame_id, ev.draw_idx, ev.kind, ev.vs_hash, ev.ps_hash, ev.detail);
++        }
++      }
 +    }
 +  }
 +
-+  UpdateVertexDumpHud(false, vertex_dump_session_frames_, vertex_dump_session_draws_,
-+                      vertex_dump_session_anomalies_, vertex_dump_session_dir_,
-+                      vertex_dump_summary_path_, true);
-+  REXGPU_INFO("[VertexDump] RECORDING STOPPED - saved {} frames ({} draws, {} flagged) to {}",
-+              vertex_dump_session_frames_, vertex_dump_session_draws_,
-+              vertex_dump_session_anomalies_, vertex_dump_summary_path_);
++  const u32 hud_frames = std::max(rec_session_all_frames_, vertex_dump_session_frames_);
++  const u32 hud_draws = std::max(rec_session_all_draws_, vertex_dump_session_draws_);
++  UpdateVertexDumpHud(false, hud_frames, hud_draws, vertex_dump_session_anomalies_,
++                      vertex_dump_session_dir_, vertex_dump_summary_path_, true);
++  REXGPU_INFO(
++      "[VertexDump] RECORDING STOPPED - saved {} frames ({} draws, {} anomalies: {} flickers, "
++      "{} shadow, {} shader) to {}",
++      hud_frames, hud_draws, vertex_dump_session_anomalies_, rec_session_mesh_flickers_,
++      rec_session_shadow_glitches_, rec_session_shader_glitches_, vertex_dump_summary_path_);
 +  vertex_dump_jsonl_.clear();
 +  vertex_dump_entries_.clear();
 +  vertex_dump_shader_stats_.clear();
 +  vertex_dump_frame_memexport_ranges_.clear();
 +  vertex_dump_memexport_passes_.clear();
++  rec_mesh_tracks_.clear();
++  rec_mesh_flicker_events_.clear();
++  rec_shadow_resolves_.clear();
++  rec_shadow_sample_states_.clear();
++  rec_shadow_pass_configs_.clear();
++  rec_shadow_glitch_events_.clear();
++  rec_ps_stats_.clear();
++  rec_shader_glitch_events_.clear();
++  rec_checked_shaders_.clear();
++  rec_frame_depth_resolve_addrs_.clear();
++  rec_frame_dedup_glitches_.clear();
 +}
 +
 +void CommandProcessor::PollVertexDumpTriggerOnSwap() {
 +  ++vertex_dump_swap_count_;
 +
 +  if (vertex_dump_recording_) {
++    FinalizeEveryFrameRecorderStats();
 +    if (vertex_dump_sample_this_frame_) {
 +      FinishVertexDumpSampleFrame();
 +      vertex_dump_sample_this_frame_ = false;
@@ -808,6 +1852,59 @@ index a066733..0a37430 100644
 +  }
 +  bad_consts_json += "]";
 +
++  // 2b. Scan active PIXEL-shader ALU float constants for NaN/Inf/extreme (>1e7) values
++  //     (catches corrupt lighting, shadow matrix, fog, exposure, and material shader glitches!).
++  u32 ps_bad_const_count = 0;
++  std::string ps_bad_consts_json = "[";
++  const auto edram_mode_sample = regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode;
++  if (!memexport_used && edram_mode_sample != xenos::EDRAMMode::kDepthOnly &&
++      active_pixel_shader_ && active_pixel_shader_->IsUcodeAnalyzed()) {
++    const auto& pcmap = active_pixel_shader_->GetConstantRegisterMap();
++    const u32 ps_const_base = regs.Get<xenos::reg::SQ_PS_CONST>().base;
++    const u32 alu_base = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++    for (u32 c = 0; c < 256u; ++c) {
++      if (!pcmap.float_dynamic_addressing &&
++          !(pcmap.float_bitmap[c >> 6] & (UINT64_C(1) << (c & 63)))) {
++        continue;
++      }
++      const u32 reg_c = ps_const_base + c;
++      if (reg_c >= 512u) break;
++      f32 v[4];
++      std::memcpy(v, &regs.values[alu_base + reg_c * 4], sizeof(v));
++      bool bad = false;
++      for (int k = 0; k < 4; ++k) {
++        if (!std::isfinite(v[k]) || std::fabs(v[k]) > 1.0e7f) {
++          bad = true;
++          break;
++        }
++      }
++      if (bad) {
++        if (ps_bad_const_count < 6u) {
++          if (ps_bad_const_count > 0u) ps_bad_consts_json += ",";
++          ps_bad_consts_json += std::format(
++              "{{\"c\":{},\"v\":[{},{},{},{}]}}", c, FormatFloatOrTag(v[0]),
++              FormatFloatOrTag(v[1]), FormatFloatOrTag(v[2]), FormatFloatOrTag(v[3]));
++        }
++        ++ps_bad_const_count;
++      }
++    }
++    if (ps_bad_const_count > 0u) {
++      auto& pst = rec_ps_stats_[ps_hash];
++      pst.ps_hash = ps_hash;
++      ++pst.bad_const_draws;
++      u64 dk = HashMix64(HashMix64(vs_hash, ps_hash), 0xBADC0575ull);
++      if (rec_frame_dedup_glitches_.insert(dk).second) {
++        ++rec_session_shader_glitches_;
++        if (rec_shader_glitch_events_.size() < 512u) {
++          rec_shader_glitch_events_.push_back(
++              {vertex_dump_frame_id_, draw_idx, vs_hash, ps_hash, "PS_BAD_CONST",
++               std::format("count={} vals={}", ps_bad_const_count, ps_bad_consts_json + "]")});
++        }
++      }
++    }
++  }
++  ps_bad_consts_json += "]";
++
 +  // 3. Fast, hard-budgeted strided triangle evaluation on 3D triangle draws only.
 +  //    Hard cap: <= 3.5 ms AND <= 4096 total evaluated verts per sampled frame so FPS never drops!
 +  u32 evaluated_verts = 0;
@@ -1019,6 +2116,7 @@ index a066733..0a37430 100644
 +  if (bad_bone_floats > 0) add_flag("BAD_BONE");
 +  if (bad_dst_floats > 0) add_flag("BAD_MEMEXPORT_DST");
 +  if (bad_const_count > 0) add_flag("BAD_CONST");
++  if (ps_bad_const_count > 0) add_flag("PS_BAD_CONST");
 +  if (max_edge_ndc > 4.0f) add_flag("STRETCHED_TRI");
 +  if (huge_ndc_verts > 0) add_flag("HUGE_NDC");
 +
@@ -1039,23 +2137,27 @@ index a066733..0a37430 100644
 +    if (flags.empty() && !memexport_used && !memexport_consumer) {
 +      ++vertex_dump_frame_normal_logged_;
 +    }
++    const bool is_shadow_pass_sample =
++        !memexport_used &&
++        (edram_mode_sample == xenos::EDRAMMode::kDepthOnly ||
++         ((regs.Get<xenos::reg::RB_COLOR_MASK>().value & 0xFFFFu) == 0u));
 +    vertex_dump_jsonl_ += std::format(
-+        "{{\"frame\":{},\"draw\":{},\"vs\":\"0x{:016X}\",\"ps\":\"0x{:016X}\",\"prim\":{},\"indices\":{},"
++        "{{\"type\":\"draw\",\"frame\":{},\"draw\":{},\"shadow_pass\":{},\"vs\":\"0x{:016X}\",\"ps\":\"0x{:016X}\",\"prim\":{},\"indices\":{},"
 +        "\"memexport\":{},\"memexport_consumer\":{},\"indexed\":{},\"ib\":\"0x{:08X}\",\"eval\":{},\"nan_inf\":{},\"zero_w\":{},"
-+        "\"huge_ndc\":{},\"bad_consts\":{},\"bad_bones\":{},\"bad_dst\":{},\"bone_range\":[{:.4f},{:.4f}],\"max_edge_ndc\":{:.4f},"
++        "\"huge_ndc\":{},\"bad_consts\":{},\"ps_bad_consts\":{},\"bad_bones\":{},\"bad_dst\":{},\"bone_range\":[{:.4f},{:.4f}],\"max_edge_ndc\":{:.4f},"
 +        "\"ndc_min\":[{:.4f},{:.4f},{:.4f}],\"ndc_max\":[{:.4f},{:.4f},{:.4f}],"
-+        "\"w_range\":[{:.4f},{:.4f}],\"flags\":\"{}\",\"streams\":{},\"memexport_dst\":{},\"bad_const_vals\":{},"
++        "\"w_range\":[{:.4f},{:.4f}],\"flags\":\"{}\",\"streams\":{},\"memexport_dst\":{},\"bad_const_vals\":{},\"ps_bad_const_vals\":{},"
 +        "\"samples\":{}}}\n",
-+        vertex_dump_frame_id_, draw_idx, vs_hash, ps_hash, static_cast<u32>(prim_type), index_count,
-+        memexport_used ? "true" : "false", memexport_consumer ? "true" : "false",
-+        index_buffer_info ? "true" : "false",
++        vertex_dump_frame_id_, draw_idx, is_shadow_pass_sample ? "true" : "false", vs_hash, ps_hash,
++        static_cast<u32>(prim_type), index_count, memexport_used ? "true" : "false",
++        memexport_consumer ? "true" : "false", index_buffer_info ? "true" : "false",
 +        index_buffer_info ? index_buffer_info->guest_base : 0u, evaluated_verts, nan_inf_verts,
-+        zero_w_verts, huge_ndc_verts, bad_const_count, bad_bone_floats, bad_dst_floats,
-+        SafeJsonFloat(bone_min), SafeJsonFloat(bone_max), SafeJsonFloat(max_edge_ndc),
-+        SafeJsonFloat(ndc_min[0]), SafeJsonFloat(ndc_min[1]), SafeJsonFloat(ndc_min[2]),
-+        SafeJsonFloat(ndc_max[0]), SafeJsonFloat(ndc_max[1]), SafeJsonFloat(ndc_max[2]),
-+        SafeJsonFloat(w_min), SafeJsonFloat(w_max), flags, streams_json, memexport_dst_json,
-+        bad_consts_json, samples_json);
++        zero_w_verts, huge_ndc_verts, bad_const_count, ps_bad_const_count, bad_bone_floats,
++        bad_dst_floats, SafeJsonFloat(bone_min), SafeJsonFloat(bone_max),
++        SafeJsonFloat(max_edge_ndc), SafeJsonFloat(ndc_min[0]), SafeJsonFloat(ndc_min[1]),
++        SafeJsonFloat(ndc_min[2]), SafeJsonFloat(ndc_max[0]), SafeJsonFloat(ndc_max[1]),
++        SafeJsonFloat(ndc_max[2]), SafeJsonFloat(w_min), SafeJsonFloat(w_max), flags, streams_json,
++        memexport_dst_json, bad_consts_json, ps_bad_consts_json, samples_json);
 +  }
 +
 +  if (!flags.empty() || vertex_dump_entries_.size() < 256) {
@@ -1086,10 +2188,18 @@ index a066733..0a37430 100644
 +
  }  // namespace rex::gpu
 diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
-index 49e5819..1fe9b0a 100644
+index 49e5819..9d3a790 100644
 --- a/src/gpu/xenos/command_processor.h
 +++ b/src/gpu/xenos/command_processor.h
-@@ -365,6 +365,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+@@ -20,6 +20,7 @@
+ #include <thread>
+ #include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include <rex/logging/log_category.h>
+@@ -365,6 +366,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
  
    ReadbackResolveMode GetReadbackResolveMode(bool legacy_readback_resolve_enabled) const;
    bool IsReadbackMemexportEnabled() const;
@@ -1097,13 +2207,18 @@ index 49e5819..1fe9b0a 100644
  
    TitleInfo title_info_;
    IPhysicalMemory& physical_memory_;
-@@ -409,6 +410,104 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+@@ -409,6 +411,262 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
  
    const Setting<bool>* driver_readback_memexport_ = nullptr;
  
 +  void PollVertexDumpTriggerOnSwap();
 +  void RecordDrawForVertexDump(xenos::PrimitiveType prim_type, u32 index_count,
 +                               const IndexBuffer* index_buffer_info);
++  void RecordEveryFrameDrawForRecorder(xenos::PrimitiveType prim_type, u32 index_count,
++                                       const IndexBuffer* index_buffer_info, bool draw_succeeded,
++                                       bool viz_killed);
++  void RecordEveryFrameCopyForRecorder();
++  void FinalizeEveryFrameRecorderStats();
 +  void StartVertexDumpSession();
 +  void FinishVertexDumpSampleFrame();
 +  void StopVertexDumpSession();
@@ -1198,6 +2313,159 @@ index 49e5819..1fe9b0a 100644
 +  std::vector<VertexDumpMemExportPass> vertex_dump_memexport_passes_;
 +  u32 vertex_dump_session_start_swap_ = 0;
 +  u64 vertex_dump_session_start_us_ = 0;
++
++  // Every-frame Mesh Pop-In/Out (Flicker), Shadow Pass/Resolve, and Shader/Texture Glitch tracking.
++  struct MeshTrackState {
++    u64 vs_hash = 0;
++    u64 ps_hash = 0;
++    u32 prim_type = 0;
++    u32 index_count = 0;
++    u8 pass_kind = 0;  // 0 = COLOR, 1 = SHADOW_DEPTH, 2 = MEMEXPORT
++    u32 cur_count = 0;
++    u32 prev_count = 0;
++    u32 steady_count = 0;
++    u32 steady_count_streak = 0;
++    u32 steady_present_streak = 0;
++    u32 absent_streak = 0;
++    u32 dip_streak = 0;
++    u32 dipped_min_count = 0;
++    u32 first_seen_frame = 0;
++    u32 last_seen_frame = 0;
++    u32 vanished_frame = 0;
++    u32 dipped_frame = 0;
++    u32 pop_flicker_count = 0;
++    u32 count_flicker_count = 0;
++    u32 total_present_frames = 0;
++    u32 cur_ib = 0;
++    u32 cur_vb0 = 0;
++    u32 last_ib = 0;
++    u32 last_vb0 = 0;
++    u32 presence_bits = 0;
++  };
++  std::unordered_map<u64, MeshTrackState> rec_mesh_tracks_;
++
++  struct MeshFlickerEvent {
++    u32 frame_id = 0;
++    u32 vanished_frame = 0;
++    u32 absent_frames = 0;
++    u64 vs_hash = 0;
++    u64 ps_hash = 0;
++    u32 prim_type = 0;
++    u32 index_count = 0;
++    u32 prev_count = 0;
++    u32 dip_count = 0;
++    u32 cur_count = 0;
++    u32 ib = 0;
++    u32 vb0 = 0;
++    u32 presence_bits = 0;
++    u8 pass_kind = 0;
++    std::string kind;
++    std::string detail;
++  };
++  std::vector<MeshFlickerEvent> rec_mesh_flicker_events_;
++
++  struct ShadowResolveTarget {
++    u32 dest_base = 0;
++    u32 depth_edram_base = 0;
++    u32 depth_format = 0;
++    u32 copy_dest_format = 0;
++    u32 width = 0;
++    u32 height = 0;
++    u32 pitch = 0;
++    u32 resolve_count = 0;
++    u32 first_resolved_frame = 0;
++    u32 last_resolved_frame = 0;
++    bool cleared_depth = false;
++  };
++  std::unordered_map<u32, ShadowResolveTarget> rec_shadow_resolves_;
++
++  struct ShadowSampleReadState {
++    u32 resolved_before_read_frames = 0;
++    u32 stale_read_frames = 0;
++    u32 last_frame_counted = 0;
++  };
++  std::unordered_map<u64, ShadowSampleReadState> rec_shadow_sample_states_;
++
++  struct ShadowPassBiasInfo {
++    u32 depth_base = 0;
++    u32 depth_format = 0;
++    bool poly_offset_front = false;
++    bool poly_offset_back = false;
++    f32 front_scale = 0.0f;
++    f32 front_offset = 0.0f;
++    f32 back_scale = 0.0f;
++    f32 back_offset = 0.0f;
++    u32 draws = 0;
++  };
++  std::unordered_map<u64, ShadowPassBiasInfo> rec_shadow_pass_configs_;
++
++  struct ShadowGlitchEvent {
++    u32 frame_id = 0;
++    u32 draw_idx = 0;
++    u64 vs_hash = 0;
++    u64 ps_hash = 0;
++    std::string kind;
++    std::string detail;
++  };
++  std::vector<ShadowGlitchEvent> rec_shadow_glitch_events_;
++
++  struct PsShaderStats {
++    u64 ps_hash = 0;
++    u32 draws = 0;
++    u32 tex_binding_count = 0;
++    bool kills_pixels = false;
++    bool writes_depth = false;
++    bool samples_shadow_map = false;
++    u32 bad_const_draws = 0;
++    u32 bad_tex_draws = 0;
++    u32 null_tex_draws = 0;
++    u32 shadow_glitch_draws = 0;
++    u32 translation_error_count = 0;
++    std::string first_error;
++  };
++  std::unordered_map<u64, PsShaderStats> rec_ps_stats_;
++
++  struct ShaderGlitchEvent {
++    u32 frame_id = 0;
++    u32 draw_idx = 0;
++    u64 vs_hash = 0;
++    u64 ps_hash = 0;
++    std::string kind;
++    std::string detail;
++  };
++  std::vector<ShaderGlitchEvent> rec_shader_glitch_events_;
++
++  std::unordered_set<u64> rec_checked_shaders_;
++  std::unordered_set<u32> rec_frame_depth_resolve_addrs_;
++  std::unordered_set<u64> rec_frame_dedup_glitches_;
++  u32 rec_frame_all_draws_ = 0;
++  u32 rec_frame_shadow_draws_ = 0;
++  u32 rec_frame_depth_resolves_ = 0;
++  u32 rec_frame_color_resolves_ = 0;
++  u32 rec_frame_failed_draws_ = 0;
++  u32 rec_frame_viz_killed_ = 0;
++  u32 rec_frame_pred_skipped_ = 0;
++  u32 rec_frame_zpd_queries_ = 0;
++  u32 rec_frame_last_depth_base_ = 0;
++  u32 rec_frame_last_depth_fmt_ = 0;
++  u32 rec_session_all_frames_ = 0;
++  u32 rec_session_all_draws_ = 0;
++  u32 rec_session_shadow_draws_ = 0;
++  u32 rec_session_depth_resolves_ = 0;
++  u32 rec_session_mesh_flickers_ = 0;
++  u32 rec_session_failed_draws_ = 0;
++  u32 rec_session_viz_killed_ = 0;
++  u32 rec_session_pred_skipped_ = 0;
++  u32 rec_session_zpd_queries_ = 0;
++  u32 rec_session_shadow_glitches_ = 0;
++  u32 rec_session_shader_glitches_ = 0;
++  u32 rec_shadow_draw_baseline_ = 0;
++  u32 rec_shadow_resolve_baseline_ = 0;
++  u32 rec_shadow_drop_streak_ = 0;
++  u32 rec_shadow_resolve_drop_streak_ = 0;
++  u32 rec_shadow_drop_start_frame_ = 0;
++  u32 rec_shadow_resolve_drop_start_frame_ = 0;
++  u32 rec_jsonl_event_count_ = 0;
 +
   private:
    xenos::reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
@@ -1300,6 +2568,31 @@ index 4dd76dd..ea2c754 100644
      textures_resolution_scaled |=
          static_cast<u32>(texture_cache_->IsActiveTextureResolutionScaled(texture_index))
          << texture_index;
+diff --git a/src/gpu/xenos/d3d12/pipeline_cache.cpp b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+index 930c315..b4e03c1 100644
+--- a/src/gpu/xenos/d3d12/pipeline_cache.cpp
++++ b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+@@ -1358,6 +1358,20 @@ bool PipelineCache::GetCurrentStateDescription(
+             bound_depth_and_color_render_target_formats[0]);
+         depth_stencil_bound_and_used = true;
+       }
++      // On D3D12 D32_FLOAT (emulating Xbox 360 D24FS8), RasterizerState.DepthBias scales by
++      // 2^(exponent(maxZ) - 23), which shrinks reverse-Z constant offsets by ~1000x at 100m
++      // and causes coplanar decal Z-fighting (e.g., Joy Ride Turbo track_decal dirt/rust overlays).
++      if (depth_stencil_bound_and_used &&
++          description_out.depth_format == xenos::DepthRenderTargetFormat::kD24FS8 &&
++          regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode == xenos::EDRAMMode::kColorDepth &&
++          (description_out.depth_func == xenos::CompareFunction::kGreaterEqual ||
++           description_out.depth_func == xenos::CompareFunction::kGreater) &&
++          (description_out.depth_bias > 0 ||
++           description_out.pixel_shader_hash == 0x94E64BBDF5C76C68ULL)) {
++        description_out.depth_bias = std::max(description_out.depth_bias, 128);
++        description_out.depth_bias_slope_scaled =
++            std::max(description_out.depth_bias_slope_scaled, 1.5f);
++      }
+     } else {
+       description_out.depth_func = xenos::CompareFunction::kAlways;
+     }
 diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
 index 7f114ad..2bc7688 100644
 --- a/src/gpu/xenos/d3d12/render_target_cache.cpp
@@ -1496,7 +2789,7 @@ index d272434..9319cf0 100644
        upload_range_start += upload_buffer_pages;
        upload_range_length -= upload_buffer_pages;
 diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
-index c0da0cc..c3d0b51 100644
+index c0da0cc..39b6119 100644
 --- a/src/gpu/xenos/d3d12/texture_cache.cpp
 +++ b/src/gpu/xenos/d3d12/texture_cache.cpp
 @@ -663,7 +663,9 @@ void D3D12TextureCache::RequestTextures(u32 used_texture_mask) {
@@ -1510,6 +2803,22 @@ index c0da0cc..c3d0b51 100644
      u32 textures_3d = used_texture_mask;
      u32 index_3d;
      while (rex::bit_scan_forward(textures_3d, &index_3d)) {
+@@ -923,8 +925,13 @@ D3D12TextureCache::SamplerParameters D3D12TextureCache::GetSamplerParameters(
+                                         ? fetch.aniso_filter
+                                         : binding.aniso_filter;
+   i32 anisotropic_override = command_processor_.GetGraphicsDriver().GetAnisotropicOverride();
+-  if (anisotropic_override > -1 && anisotropic_override < 6 && has_mips && !mip_base_map &&
+-      min_mag_linear && mip_filter_bilinear_or_trilinear) {
++  // Preserve native mipmap smoothing on Joy Ride Turbo's ocean water shader (track_water.pso)
++  // so 16x AF does not expose grazing-angle repeating tile grids on the distant ocean skirt.
++  const bool skip_aniso_override =
++      command_processor_.GetActivePixelShader() != nullptr &&
++      command_processor_.GetActivePixelShader()->GetUcodeDataHash() == 0xA11689A14A2B1003ULL;
++  if (!skip_aniso_override && anisotropic_override > -1 && anisotropic_override < 6 && has_mips &&
++      !mip_base_map && min_mag_linear && mip_filter_bilinear_or_trilinear) {
+     aniso_filter = static_cast<xenos::AnisoFilter>(anisotropic_override);
+   }
+   aniso_filter = std::min(aniso_filter, xenos::AnisoFilter::kMax161);
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
 index 00eb01f..31f690f 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
@@ -2267,7 +3576,7 @@ index 01fa61b..c5fe579 100644
  
    /** Pages whose buffer contents are in sync with guest memory. */
 diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
-index be7773d..2230d04 100644
+index be7773d..1b895da 100644
 --- a/src/gpu/xenos/vulkan/command_processor.cpp
 +++ b/src/gpu/xenos/vulkan/command_processor.cpp
 @@ -3738,35 +3738,36 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
@@ -2353,7 +3662,39 @@ index be7773d..2230d04 100644
      }
      frame_open_ = false;
      // The frame's last submission is the one that ended.
-@@ -5807,6 +5812,10 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
+@@ -5385,14 +5390,28 @@ void VulkanCommandProcessor::UpdateDynamicState(
+     f32 depth_bias_constant_factor, depth_bias_slope_factor;
+     draw_state::GetPreferredFacePolygonOffset(regs, primitive_polygonal, depth_bias_slope_factor,
+                                               depth_bias_constant_factor);
++    const auto depth_fmt = regs.Get<xenos::reg::RB_DEPTH_INFO>().depth_format;
+     depth_bias_constant_factor *=
+-        regs.Get<xenos::reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24S8
++        depth_fmt == xenos::DepthRenderTargetFormat::kD24S8
+             ? draw_state::kD3D10PolygonOffsetFactorUnorm24
+             : draw_state::kD3D10PolygonOffsetFactorFloat24;
+     // Non square resolution scaling takes the max scale, as extra bias beats Z fighting.
+-    depth_bias_slope_factor *=
+-        xenos::kPolygonOffsetScaleSubpixelUnit *
++    const f32 res_scale_max =
+         static_cast<f32>(std::max(draw_resolution_scale_x, draw_resolution_scale_y));
++    depth_bias_slope_factor *= xenos::kPolygonOffsetScaleSubpixelUnit * res_scale_max;
++    // Compensate for float32 depth bias exponent shrinkage on reverse-Z color-pass decals
++    // (e.g., Joy Ride Turbo track_decal dirt/rust overlays).
++    const auto depth_ctl = draw_state::GetNormalizedDepthControl(regs);
++    const u64 active_ps_hash =
++        GetActivePixelShader() ? GetActivePixelShader()->GetUcodeDataHash() : 0ULL;
++    if (depth_ctl.z_enable && depth_fmt == xenos::DepthRenderTargetFormat::kD24FS8 &&
++        regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode == xenos::EDRAMMode::kColorDepth &&
++        (depth_ctl.zfunc == xenos::CompareFunction::kGreaterEqual ||
++         depth_ctl.zfunc == xenos::CompareFunction::kGreater) &&
++        (depth_bias_constant_factor > 0.0f || active_ps_hash == 0x94E64BBDF5C76C68ULL)) {
++      depth_bias_constant_factor = std::max(depth_bias_constant_factor, 128.0f);
++      depth_bias_slope_factor = std::max(depth_bias_slope_factor, 1.5f * res_scale_max);
++    }
+     // Compares the bit patterns so NaN does not invalidate on every draw.
+     dynamic_depth_bias_update_needed_ |= std::bit_cast<u32>(dynamic_depth_bias_constant_factor_) !=
+                                          std::bit_cast<u32>(depth_bias_constant_factor);
+@@ -5807,6 +5826,10 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
        u32 texture_signs_mask = ((UINT32_C(1) << 8) - 1) << texture_signs_shift;
        dirty |= (texture_signs_uint & texture_signs_mask) != texture_signs_shifted;
        texture_signs_uint = (texture_signs_uint & ~texture_signs_mask) | texture_signs_shifted;
@@ -2460,6 +3801,24 @@ index 7b91460..1372f70 100644
        u32 upload_buffer_pages = static_cast<u32>(upload_buffer_size >> GetPageSizeLog2());
        upload_range_start += upload_buffer_pages;
        upload_range_length -= upload_buffer_pages;
+diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
+index c1c61d1..076c7c5 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -684,7 +684,12 @@ VulkanTextureCache::SamplerParameters VulkanTextureCache::GetSamplerParameters(
+   parameters.mip_min_level = mip_min_level;
+   bool has_mips = mip_max_level > mip_min_level;
+   i32 anisotropic_override = command_processor_.GetGraphicsDriver().GetAnisotropicOverride();
+-  if (anisotropic_override > -1 && anisotropic_override < 6 && has_mips &&
++  // Preserve native mipmap smoothing on Joy Ride Turbo's ocean water shader (track_water.pso)
++  // so 16x AF does not expose grazing-angle repeating tile grids on the distant ocean skirt.
++  const bool skip_aniso_override =
++      command_processor_.GetActivePixelShader() != nullptr &&
++      command_processor_.GetActivePixelShader()->GetUcodeDataHash() == 0xA11689A14A2B1003ULL;
++  if (!skip_aniso_override && anisotropic_override > -1 && anisotropic_override < 6 && has_mips &&
+       !parameters.mip_base_map && min_mag_linear && mip_filter_bilinear_or_trilinear) {
+     aniso_filter = static_cast<xenos::AnisoFilter>(anisotropic_override);
+   }
 diff --git a/src/hid/input_system.cpp b/src/hid/input_system.cpp
 index 5ec15f9..9f223a4 100644
 --- a/src/hid/input_system.cpp
@@ -2576,8 +3935,336 @@ index 643abf2..398c7bc 100644
    }
  }
  
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp b/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp
+index 116b4d7..5639d8e 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp
+@@ -39,6 +39,15 @@ kernel::XMADecoder* GetXMADecoder(TitleRuntime& runtime) {
+   return apu ? &apu->GetXMADecoder() : nullptr;
+ }
+ 
++std::unique_lock<std::mutex> LockXMAContext(TitleRuntime& runtime, u32 guest_ptr) {
++  if (auto* decoder = GetXMADecoder(runtime)) {
++    if (auto* ctx = decoder->GetContextByGuestPtr(guest_ptr)) {
++      return ctx->Lock();
++    }
++  }
++  return {};
++}
++
+ }  // namespace
+ 
+ u32 XMACreateContext_entry(MappedU32 context_out_ptr) {
+@@ -132,6 +141,11 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
+                  output_buffer_guest_ptr);
+   }
+ 
++  // Clear decoder internal state BEFORE storing the initial context fields so Clear()
++  // does not overwrite input_buffer_read_offset back to 32.
++  StoreXMAContextIndexedRegister(kernel::GetCurrent(), 0x1A80, context_ptr.GetGuestAddress());
++
++  auto lock = LockXMAContext(kernel::GetCurrent(), context_ptr.GetGuestAddress());
+   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
+ 
+   XMA_CONTEXT_DATA context(context_ptr);
+@@ -156,12 +170,11 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
+ 
+   context.Store(context_ptr);
+ 
+-  StoreXMAContextIndexedRegister(kernel::GetCurrent(), 0x1A80, context_ptr.GetGuestAddress());
+-
+   return 0;
+ }
+ 
+ u32 XMASetLoopData_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_DATA> loop_data) {
++  auto lock = LockXMAContext(kernel::GetCurrent(), context_ptr.GetGuestAddress());
+   XMA_CONTEXT_DATA context(context_ptr);
+ 
+   context.loop_start = loop_data->loop_start;
+@@ -181,6 +194,7 @@ u32 XMAGetInputBufferReadOffset_entry(MappedVoid context_ptr) {
+ }
+ 
+ u32 XMASetInputBufferReadOffset_entry(MappedVoid context_ptr, u32 value) {
++  auto lock = LockXMAContext(kernel::GetCurrent(), context_ptr.GetGuestAddress());
+   XMA_CONTEXT_DATA context(context_ptr);
+   context.input_buffer_read_offset = value;
+   context.Store(context_ptr);
+@@ -197,6 +211,7 @@ u32 XMASetInputBuffer0_entry(MappedVoid context_ptr, MappedVoid buffer, u32 pack
+                  buffer.GetGuestAddress());
+   }
+ 
++  auto lock = LockXMAContext(kernel::GetCurrent(), context_ptr.GetGuestAddress());
+   XMA_CONTEXT_DATA context(context_ptr);
+ 
+   context.input_buffer_0_ptr = buffer_physical_address;
+@@ -213,6 +228,7 @@ u32 XMAIsInputBuffer0Valid_entry(MappedVoid context_ptr) {
+ }
+ 
+ u32 XMASetInputBuffer0Valid_entry(MappedVoid context_ptr) {
++  auto lock = LockXMAContext(kernel::GetCurrent(), context_ptr.GetGuestAddress());
+   XMA_CONTEXT_DATA context(context_ptr);
+   context.input_buffer_0_valid = 1;
+   context.Store(context_ptr);
+@@ -229,6 +245,7 @@ u32 XMASetInputBuffer1_entry(MappedVoid context_ptr, MappedVoid buffer, u32 pack
+                  buffer.GetGuestAddress());
+   }
+ 
++  auto lock = LockXMAContext(kernel::GetCurrent(), context_ptr.GetGuestAddress());
+   XMA_CONTEXT_DATA context(context_ptr);
+ 
+   context.input_buffer_1_ptr = buffer_physical_address;
+@@ -245,6 +262,7 @@ u32 XMAIsInputBuffer1Valid_entry(MappedVoid context_ptr) {
+ }
+ 
+ u32 XMASetInputBuffer1Valid_entry(MappedVoid context_ptr) {
++  auto lock = LockXMAContext(kernel::GetCurrent(), context_ptr.GetGuestAddress());
+   XMA_CONTEXT_DATA context(context_ptr);
+   context.input_buffer_1_valid = 1;
+   context.Store(context_ptr);
+@@ -258,6 +276,7 @@ u32 XMAIsOutputBufferValid_entry(MappedVoid context_ptr) {
+ }
+ 
+ u32 XMASetOutputBufferValid_entry(MappedVoid context_ptr) {
++  auto lock = LockXMAContext(kernel::GetCurrent(), context_ptr.GetGuestAddress());
+   XMA_CONTEXT_DATA context(context_ptr);
+   context.output_buffer_valid = 1;
+   context.Store(context_ptr);
+@@ -271,6 +290,7 @@ u32 XMAGetOutputBufferReadOffset_entry(MappedVoid context_ptr) {
+ }
+ 
+ u32 XMASetOutputBufferReadOffset_entry(MappedVoid context_ptr, u32 value) {
++  auto lock = LockXMAContext(kernel::GetCurrent(), context_ptr.GetGuestAddress());
+   XMA_CONTEXT_DATA context(context_ptr);
+   context.output_buffer_read_offset = value;
+   context.Store(context_ptr);
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_crypt.cpp b/src/kernel/xboxkrnl/xboxkrnl_crypt.cpp
+index e9bdf11..11f008f 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_crypt.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_crypt.cpp
+@@ -827,14 +827,14 @@ void ToHost(const XECRYPT_AES_STATE& title, EXCRYPT_AES_STATE& host) {
+ }
+ 
+ void ToHost(const AESSchedule& title, EXCRYPT_AES_SCHEDULE& host) {
+-  std::array<u32, std::size(title.words)> words;
++  std::array<u32, std::extent_v<decltype(AESSchedule::words)>> words;
+   std::transform(std::begin(title.words), std::end(title.words), words.begin(),
+                  [](const be_u32& word) { return static_cast<u32>(word); });
+   std::memcpy(&host, words.data(), sizeof(host));
+ }
+ 
+ void ToGuest(const EXCRYPT_AES_SCHEDULE& host, AESSchedule& title) {
+-  std::array<u32, std::size(title.words)> words;
++  std::array<u32, std::extent_v<decltype(AESSchedule::words)>> words;
+   std::memcpy(words.data(), &host, sizeof(host));
+   std::copy(words.begin(), words.end(), std::begin(title.words));
+ }
+diff --git a/src/kernel/xma/context.cpp b/src/kernel/xma/context.cpp
+index 6cd1944..0918094 100644
+--- a/src/kernel/xma/context.cpp
++++ b/src/kernel/xma/context.cpp
+@@ -86,8 +86,27 @@ bool XMAContext::Work() {
+   }
+ 
+   std::lock_guard<std::mutex> lock(lock_);
++  if (!IsAllocated() || !IsEnabled()) {
++    return false;
++  }
+   SetEnabled(false);
++  return WorkLocked();
++}
+ 
++bool XMAContext::KickAndWork() {
++  if (!IsAllocated()) {
++    return false;
++  }
++
++  std::lock_guard<std::mutex> lock(lock_);
++  if (!IsAllocated()) {
++    return false;
++  }
++  SetEnabled(false);
++  return WorkLocked();
++}
++
++bool XMAContext::WorkLocked() {
+   auto context_ptr = GetAddressSpace()->TranslateVirtual(GetGuestPtr());
+   XMA_CONTEXT_DATA data(context_ptr);
+   const XMA_CONTEXT_DATA initial_data = data;
+@@ -118,12 +137,25 @@ bool XMAContext::Work() {
+   }
+ 
+   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
++    const u32 prev_ro = data.input_buffer_read_offset;
++    const u32 prev_cb = data.current_buffer;
++    const u32 prev_v0 = data.input_buffer_0_valid;
++    const u32 prev_v1 = data.input_buffer_1_valid;
++    const u8 prev_rem_sf = current_frame_remaining_subframes_;
++    const i32 prev_rem_out = remaining_subframe_blocks_in_output_buffer_;
++
+     Decode(&data);
+     Consume(&output_rb, &data);
+ 
+     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
+       break;
+     }
++    if (data.input_buffer_read_offset == prev_ro && data.current_buffer == prev_cb &&
++        data.input_buffer_0_valid == prev_v0 && data.input_buffer_1_valid == prev_v1 &&
++        current_frame_remaining_subframes_ == prev_rem_sf &&
++        remaining_subframe_blocks_in_output_buffer_ == prev_rem_out) {
++      break;
++    }
+   }
+ 
+   data.output_buffer_write_offset = output_rb.GetWriteOffset() / kOutputBytesPerBlock;
+@@ -167,6 +199,10 @@ void XMAContext::ClearLocked(XMA_CONTEXT_DATA* data) {
+   data->input_buffer_read_offset = kBitsPerPacketHeader;
+   data->output_buffer_read_offset = 0;
+   data->output_buffer_write_offset = 0;
++  data->error_status = 0;
++  data->error_set = 0;
++  data->parser_error_status = 0;
++  data->parser_error_set = 0;
+ 
+   ResetDecoderState();
+ }
+@@ -376,7 +412,9 @@ void XMAContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
+                                     const XMA_CONTEXT_DATA& initial_data, u8* context_ptr) {
+   XMA_CONTEXT_DATA fresh(context_ptr);
+ 
+-  fresh.loop_count = data.loop_count;
++  if (data.loop_count != initial_data.loop_count) {
++    fresh.loop_count = data.loop_count;
++  }
+   fresh.output_buffer_write_offset = data.output_buffer_write_offset;
+   if (initial_data.input_buffer_0_valid && !data.input_buffer_0_valid) {
+     fresh.input_buffer_0_valid = 0;
+@@ -389,10 +427,17 @@ void XMAContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
+     fresh.output_buffer_valid = 0;
+   }
+ 
+-  fresh.input_buffer_read_offset = data.input_buffer_read_offset;
+-  fresh.error_status = data.error_status;
+-  fresh.current_buffer = data.current_buffer;
+-  fresh.output_buffer_read_offset = data.output_buffer_read_offset;
++  if (data.input_buffer_read_offset != initial_data.input_buffer_read_offset) {
++    fresh.input_buffer_read_offset = data.input_buffer_read_offset;
++  }
++  if (data.error_status != initial_data.error_status) {
++    fresh.error_status = data.error_status;
++  }
++  if (data.current_buffer != initial_data.current_buffer) {
++    fresh.current_buffer = data.current_buffer;
++  }
++  // Never overwrite fresh.output_buffer_read_offset: the guest owns it and may advance it
++  // concurrently with decoding.
+ 
+   fresh.Store(context_ptr);
+ }
+@@ -587,7 +632,7 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
+ 
+     u64 frame_size = combined.Peek(kBitsPerFrameHeader);
+     if (frame_size == xma::kMaxFrameLength) {
+-      data->error_status = 4;
++      SwapInputBuffer(data);
+       return;
+     }
+     packet_info.current_frame_size = static_cast<u32>(frame_size);
+@@ -610,7 +655,7 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
+     if (stream.GetBitsRemaining() < packet_info.current_frame_size) {
+       const u8* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
+       if (!next_packet) {
+-        data->error_status = 4;
++        // Wait for the guest to submit the next input buffer instead of permanently erroring out.
+         return;
+       }
+       std::memcpy(input_buffer_.data() + kBytesPerPacketData, next_packet + kBytesPerPacketHeader,
+diff --git a/src/kernel/xma/context.h b/src/kernel/xma/context.h
+index 106e9b7..889ff08 100644
+--- a/src/kernel/xma/context.h
++++ b/src/kernel/xma/context.h
+@@ -175,6 +175,8 @@ class XMAContext {
+ 
+   int Setup(u32 id, kernel::GuestAddressSpace* memory, u32 guest_ptr);
+   bool Work();
++  bool KickAndWork();
++  std::unique_lock<std::mutex> Lock() { return std::unique_lock<std::mutex>(lock_); }
+ 
+   void Enable();
+   bool WaitIdle(bool poll);
+@@ -201,6 +203,7 @@ class XMAContext {
+   }
+ 
+  private:
++  bool WorkLocked();
+   static void SwapInputBuffer(XMA_CONTEXT_DATA* data);
+   static int GetSampleRate(int id);
+   static i16 GetPacketNumber(size_t size, size_t bit_offset);
+diff --git a/src/kernel/xma/decoder.cpp b/src/kernel/xma/decoder.cpp
+index 9d6ae97..cfbfee5 100644
+--- a/src/kernel/xma/decoder.cpp
++++ b/src/kernel/xma/decoder.cpp
+@@ -195,6 +195,14 @@ bool XMADecoder::BlockOnContext(u32 context_ptr, bool poll) {
+   return context.WaitIdle(poll);
+ }
+ 
++XMAContext* XMADecoder::GetContextByGuestPtr(u32 context_ptr) {
++  auto context_id = GetContextID(context_ptr);
++  if (context_id < 0) {
++    return nullptr;
++  }
++  return &contexts_[context_id];
++}
++
+ bool XMADecoder::SignalContext(u32 base_register, u32 context_physical_address) {
+   const u32 array_base = GetContextArrayAddress();
+   if (context_physical_address < array_base) {
+@@ -247,27 +255,20 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
+   register_file_[r] = value;
+ 
+   if (r >= XMARegister::Context0Kick && r <= XMARegister::Context9Kick) {
+-    // XMAEnableContext writes the kick registers.
++    // XMAEnableContext / XAudio2 writes the kick registers.
++    // Decode synchronously inline under each context's lock without exposing is_enabled_
++    // to the background worker thread, eliminating guest/worker 64-byte context races.
+     u32 base_context_id = (r - XMARegister::Context0Kick) * 32;
+-    u32 kicked_value = value;
+     for (int i = 0; value && i < 32; ++i, value >>= 1) {
+       if (value & 1) {
+         u32 context_id = base_context_id + i;
+         auto& context = contexts_[context_id];
+-        context.Enable();
+-      }
+-    }
+-    // Decode inline, a worker sweep would stall the audio thread 50 to 100ms in kick bursts.
+-    for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
+-      if (kicked_value & 1) {
+-        u32 context_id = base_context_id + i;
+-        auto& context = contexts_[context_id];
+-        if (context.Work()) {
++        if (context.KickAndWork()) {
+           context.SignalWorkDone();
++          REX_PERF_INC("xma_frames_decoded");
+         }
+       }
+     }
+-    work_event_->Set();
+   } else if (r >= XMARegister::Context0Lock && r <= XMARegister::Context9Lock) {
+     // XMADisableContext writes the lock registers.
+     u32 base_context_id = (r - XMARegister::Context0Lock) * 32;
+diff --git a/src/kernel/xma/decoder.h b/src/kernel/xma/decoder.h
+index 527f3d5..3d9bfd8 100644
+--- a/src/kernel/xma/decoder.h
++++ b/src/kernel/xma/decoder.h
+@@ -66,6 +66,7 @@ class XMADecoder {
+    * @return True when the context is idle or the pointer is not a context.
+    */
+   bool BlockOnContext(u32 context_ptr, bool poll);
++  XMAContext* GetContextByGuestPtr(u32 context_ptr);
+ 
+   /**
+    * Sets the bit of a context in an indexed register such as the Kick or Lock registers.
 diff --git a/src/ui/imgui_host.cpp b/src/ui/imgui_host.cpp
-index c05cc8a..f32c390 100644
+index c05cc8a..228a9c0 100644
 --- a/src/ui/imgui_host.cpp
 +++ b/src/ui/imgui_host.cpp
 @@ -10,7 +10,10 @@
@@ -2700,7 +4387,7 @@ index c05cc8a..f32c390 100644
 +                          20);
 +
 +      ImGui::SetCursorScreenPos(ImVec2(cursor.x + icon_w, cursor.y));
-+      ImGui::TextColored(ImVec4(1.0f, 0.36f, 0.36f, 1.0f), "REC MODEL DATA");
++      ImGui::TextColored(ImVec4(1.0f, 0.36f, 0.36f, 1.0f), "REC GPU / MODEL GLITCHES");
 +      ImGui::SameLine();
 +      ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.98f, 1.0f), "  [F9: Stop]");
 +
@@ -2730,7 +4417,7 @@ index c05cc8a..f32c390 100644
 +                      0, std::max(2.0f, line_h * 0.14f));
 +
 +      ImGui::SetCursorScreenPos(ImVec2(cursor.x + icon_w, cursor.y));
-+      ImGui::TextColored(ImVec4(0.32f, 0.95f, 0.55f, 1.0f), "MODEL DATA SAVED");
++      ImGui::TextColored(ImVec4(0.32f, 0.95f, 0.55f, 1.0f), "GPU / MODEL LOG SAVED");
 +      ImGui::SameLine();
 +      ImGui::TextColored(ImVec4(0.88f, 0.92f, 0.96f, 0.95f), "  (%u frames, %u anomalies)",
 +                         status.frames_recorded, status.anomalies_found);

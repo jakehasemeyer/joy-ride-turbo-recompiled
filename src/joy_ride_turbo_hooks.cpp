@@ -282,11 +282,16 @@ REX_HOOK_RAW(sub_82392F40) {
     const char* s = std::getenv("JRT_KEEP_MSAA");
     return s && std::strcmp(s, "1") == 0;
   }();
-  if (!keep_msaa && ctx.r3.u32 != 0 && base != nullptr) {
+  if (ctx.r3.u32 != 0 && base != nullptr) {
     uint32_t zero = 0;
-    std::memcpy(base + ctx.r3.u32 + 260, &zero, 4);    // SceneRenderer::m_msaaMode = 0 (1x MSAA)
+    // Always use native full-res particles/exhaust/crate-glow/glare (mode 0); sub_82392F40
+    // natively supports mode 0 for both 1x MSAA and 4x MSAA, eliminating 640x360 pixelation
+    // and 2x2 EDRAM-aliased checkerboard artifacts around boost flames, glare, and item crates.
     std::memcpy(base + ctx.r3.u32 + 17448, &zero, 4);  // SceneRenderer::m_halfResMode = 0 (full-res)
-    std::memcpy(base + 0x83236CF8, &zero, 4);          // D3D::g_Enable4xFastClear = 0 (native clear)
+    if (!keep_msaa) {
+      std::memcpy(base + ctx.r3.u32 + 260, &zero, 4);  // SceneRenderer::m_msaaMode = 0 (1x MSAA)
+      std::memcpy(base + 0x83236CF8, &zero, 4);        // D3D::g_Enable4xFastClear = 0 (native clear)
+    }
   }
   __imp__sub_82392F40(ctx, base);
 }
