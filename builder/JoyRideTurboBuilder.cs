@@ -524,7 +524,7 @@ namespace JoyRideTurboBuilder
             _scaledRoot = new Grid { ClipToBounds = true, LayoutTransform = _uiScale };
             var root = _scaledRoot;
 
-            // 1. Full-Window Real Joy Ride Turbo 1440p Menu Screenshot Backdrop (falls back to procedural vector art if absent)
+            // 1. Full-Window Real Joy Ride Turbo 4K Menu Screenshot Backdrop (falls back to procedural vector art if absent)
             if (_imgBackdrop != null)
             {
                 var bgImg = new Image
