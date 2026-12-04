@@ -1,5 +1,6 @@
 // joy_ride_turbo - ReXGlue Recompiled PC Port
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
@@ -22,15 +23,23 @@
 
 #include <imgui.h>
 #include <rex/app/title_app.h>
+#include <rex/apu/audio_system.h>
 #include <rex/gpu/graphics_system.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
 #include <rex/settings_registry.h>
+#include <rex/ui/style.h>
 #include <rex/ui/ui_system.h>
+#include <rex/xam/achievement_manager.h>
 
 #include "generated/default/joy_ride_turbo_init.h"
+#include "xbox360_achievement_toast.h"
 
 extern std::atomic<double> g_jrt_target_fps;
+extern std::atomic<rex::apu::IAudioSystem*> g_jrt_audio_system;
+extern std::atomic<int> g_jrt_shadow_quality;
+extern std::atomic<int> g_jrt_res_scale;
+extern std::atomic<bool> g_jrt_native_offscreen_scale;
 extern std::atomic<bool> g_jrt_sona_active;
 extern std::mutex g_jrt_sona_credit_mtx;
 extern std::string g_jrt_sona_credit_text;
@@ -120,6 +129,7 @@ struct SavedGraphicsConfig {
   std::string res_scale;
   std::string gpu_backend;
   std::string fxaa_mode;
+  std::string shadow_quality;
   bool has_keep_msaa = false;
   bool keep_msaa = false;
 };
@@ -162,6 +172,9 @@ SavedGraphicsConfig LoadSavedGraphicsConfig() {
         cfg.gpu_backend = v;
       } else if (k == "fxaa_mode" && (v == "none" || v == "fxaa" || v == "fxaa_extreme")) {
         cfg.fxaa_mode = v;
+      } else if (k == "shadow_quality" &&
+                 (v == "ultra" || v == "high" || v == "medium" || v == "low")) {
+        cfg.shadow_quality = v;
       } else if (k == "keep_msaa" && !v.empty()) {
         cfg.has_keep_msaa = true;
         cfg.keep_msaa = (v == "true" || v == "1");
@@ -170,6 +183,34 @@ SavedGraphicsConfig LoadSavedGraphicsConfig() {
     break;
   }
   return cfg;
+}
+
+int DetectDesktopRefreshRateHz() {
+#ifdef _WIN32
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24 &&
+      dm.dmDisplayFrequency <= 480) {
+    return static_cast<int>(dm.dmDisplayFrequency);
+  }
+#endif
+  return 60;
+}
+
+int ParseShadowQualityLevel(std::string_view q) {
+  if (q == "ultra") return 0;
+  if (q == "medium") return 2;
+  if (q == "low") return 3;
+  return 1;  // high (default)
+}
+
+const char* ShadowQualityName(int level) {
+  switch (level) {
+    case 0: return "ultra";
+    case 2: return "medium";
+    case 3: return "low";
+    default: return "high";
+  }
 }
 
 #ifdef _WIN32
@@ -221,6 +262,7 @@ class JoyRideTurboApp : public rex::app::TitleApp {
     set("kernel.license_mask", "1");
     set("runtime.title_memory_mb", "0");
     set("runtime.writable_code_segments", "true");
+    set("apu.max_queued_frames", "12");
 
     // Window & graphics defaults: 1440p (2x), 16x AF, 120 FPS target.
     // Apply any user-saved graphics settings from jrt_controls.ini as title defaults
@@ -228,8 +270,18 @@ class JoyRideTurboApp : public rex::app::TitleApp {
     const SavedGraphicsConfig saved_gfx = LoadSavedGraphicsConfig();
     const std::string eff_fps = saved_gfx.target_fps.empty() ? "120.0" : saved_gfx.target_fps;
     const std::string eff_scale = saved_gfx.res_scale.empty() ? "2" : saved_gfx.res_scale;
+    const char* shadow_env = std::getenv("JRT_SHADOW_QUALITY");
+    const std::string eff_shadow = (shadow_env && *shadow_env)
+                                       ? std::string(shadow_env)
+                                       : (saved_gfx.shadow_quality.empty() ? "high"
+                                                                           : saved_gfx.shadow_quality);
+    g_jrt_shadow_quality.store(ParseShadowQualityLevel(eff_shadow), std::memory_order_relaxed);
+    const int monitor_hz = DetectDesktopRefreshRateHz();
+    const int desired_fps_hz = static_cast<int>(std::strtod(eff_fps.c_str(), nullptr) + 0.5);
+    const int video_refresh_hz =
+        std::clamp(std::max(monitor_hz, desired_fps_hz > 0 ? desired_fps_hz : monitor_hz), 60, 240);
     set("ui.title", "Joy Ride Turbo");
-    set("ui.video_mode_refresh_rate", "240");
+    set("ui.video_mode_refresh_rate", std::to_string(video_refresh_hz));
     set("gpu.vsync", "false");
     set("gpu.frame_limit", eff_fps);
     set("gpu.resolution_scale_x", eff_scale);
@@ -249,6 +301,12 @@ class JoyRideTurboApp : public rex::app::TitleApp {
     set("gpu.d3d12.readback_resolve", "false");
     set("gpu.xenos.readback_memexport", "false");
     set("gpu.d3d12.submit_on_primary_buffer_end", "false");
+    // Rely on hardware OS page-write watches (WatchPhysicalWrites) instead of wiping
+    // all static vertex/index buffer valid flags every frame.
+    set("gpu.xenos.clear_memory_page_state", "false");
+    // Evaluate unclipped D3D9 clear-quad VS bounds on CPU so 1280x720 depth/stencil clears
+    // do not claim all 2048 EDRAM tiles and thrash ownership with the color buffer.
+    set("gpu.xenos.execute_unclipped_draw_vs_on_cpu", "true");
 
     // Native PC racing keyboard bindings matched to Joy Ride Turbo's data/input/gamepad.lua
     // (controllers still work simultaneously). Explicitly override all rexhid defaults so
@@ -290,7 +348,16 @@ class JoyRideTurboApp : public rex::app::TitleApp {
       ApplyWin32WindowIcon(ui);
       ui->PostTask([ui] { ApplyWin32WindowIcon(ui); });
 #endif
+      // Suppress the SDK's default bottom-right ImGui toast so only our Xbox 360 toast renders.
+      auto& style = ui->GetStyle();
+      style.metrics.toast_padding = -20000.0f;
+      style.metrics.window_alpha.toast = 0.0f;
+      style.toast.text.a = 0.0f;
+      style.toast.title.a = 0.0f;
+
       ui->AddDialog(std::make_unique<SonaCreditBadge>());
+      xbox_toast_ = std::make_unique<Xbox360AchievementToast>(*ui);
+      xbox_toast_dialog_guard_ = ui->AddDialog(*xbox_toast_);
     }
     return res;
   }
@@ -301,20 +368,37 @@ class JoyRideTurboApp : public rex::app::TitleApp {
       ui->PostTask([ui] { ApplyWin32WindowIcon(ui); });
     }
 #endif
+    if (xbox_toast_) {
+      g_jrt_audio_system.store(&GetAudio(), std::memory_order_relaxed);
+      auto& ach_mgr = title.GetAchievementManager();
+      xbox_toast_->SetPreviewCatalog(ach_mgr.ListAchievements());
+      achievement_callback_guard_ = ach_mgr.RegisterNotificationCallback(
+          [toast = xbox_toast_.get()](const rex::xam::AchievementEvent& event) {
+            if (toast) {
+              toast->Push(event.achievement);
+            }
+          });
+    }
     const auto& gs = GetGraphics().GetSettings();
     const double target_fps = gs.frame_limit.Get();
     const int scale_x = gs.resolution_scale_x.Get();
     const int scale_y = gs.resolution_scale_y.Get();
+    g_jrt_res_scale.store(std::max(scale_x, scale_y), std::memory_order_relaxed);
+    const char* native_scale_env = std::getenv("JRT_NATIVE_OFFSCREEN_SCALE");
+    g_jrt_native_offscreen_scale.store(
+        native_scale_env != nullptr && std::strcmp(native_scale_env, "1") == 0,
+        std::memory_order_relaxed);
     const int eff_w = 1280 * scale_x;
     const int eff_h = 720 * scale_y;
     const char* msaa_env = std::getenv("JRT_KEEP_MSAA");
     const bool keep_msaa = msaa_env && std::strcmp(msaa_env, "1") == 0;
     REXLOG_INFO(
-        "[JRT Config] driver={} | resolution={}x{} ({}x{}) | target_fps={} | vsync={} | "
-        "msaa={} | aniso_override={} | player_name={}",
+        "[JRT Config] driver={} | resolution={}x{} ({}x{}) | target_fps={} | monitor_hz={} | "
+        "vsync={} | msaa={} | shadows={} | aniso_override={} | player_name={}",
         GetGraphics().GetDriverName(), eff_w, eff_h, scale_x, scale_y,
         (target_fps > 0.0) ? std::to_string(static_cast<int>(target_fps + 0.5)) : "uncapped",
-        gs.vsync.Get() ? "on" : "off", keep_msaa ? "4x" : "1x",
+        DetectDesktopRefreshRateHz(), gs.vsync.Get() ? "on" : "off", keep_msaa ? "4x" : "1x",
+        ShadowQualityName(g_jrt_shadow_quality.load(std::memory_order_relaxed)),
         gs.anisotropic_override.Get(), GetJrtPlayerNameForLog());
 
     // Scale the game's fixed 1/30s timestep constants to match target FPS
@@ -335,6 +419,19 @@ class JoyRideTurboApp : public rex::app::TitleApp {
     }
     return rex::app::TitleApp::OnTitleLaunch(title);
   }
+
+  void OnRelease() override {
+    g_jrt_audio_system.store(nullptr, std::memory_order_relaxed);
+    achievement_callback_guard_ = {};
+    xbox_toast_dialog_guard_ = {};
+    xbox_toast_.reset();
+    rex::app::TitleApp::OnRelease();
+  }
+
+ private:
+  std::unique_ptr<Xbox360AchievementToast> xbox_toast_;
+  rex::ScopeGuard xbox_toast_dialog_guard_;
+  rex::ScopeGuard achievement_callback_guard_;
 };
 
 REX_TITLE_APP(JoyRideTurboApp)

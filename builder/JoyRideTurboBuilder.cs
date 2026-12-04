@@ -108,6 +108,7 @@ namespace JoyRideTurboBuilder
         private string _resScale = "2";
         private string _gpuBackend = "d3d12";
         private string _fxaaMode = "fxaa"; // "none", "fxaa", "fxaa_extreme"
+        private string _shadowQuality = "high"; // "ultra", "high", "medium", "low"
         private bool _keepMsaa = false;
         private TextBlock _gfxStatusText;
         private bool _isBuilding = false;
@@ -1899,6 +1900,11 @@ namespace JoyRideTurboBuilder
             rowAA.Children.Add(msaaGroup);
             sp.Children.Add(rowAA);
 
+            var shadowGroup = MakeOptionGroup("Shadow Quality (Cascade Resolution & Count)",
+                new[] { "ultra|Ultra (Stock 1344×3)", "high|High (1024×3 · Recommended)", "medium|Medium (768×2 · Fast)", "low|Low (512×2 · Handheld)" },
+                _shadowQuality, val => { _shadowQuality = val; markGfxDirty(); });
+            sp.Children.Add(shadowGroup);
+
             // Glitch Recorder Save Location (F9 Start/Stop Model, Shader, Shadow & Mesh Flicker Recorder)
             var saveGroup = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
             saveGroup.Children.Add(new TextBlock
@@ -1964,7 +1970,8 @@ namespace JoyRideTurboBuilder
                     string apiStr = (_gpuBackend == "vulkan") ? "Vulkan" : "D3D12";
                     string aaStr = (_fxaaMode == "fxaa_extreme") ? "FXAA Extreme" : ((_fxaaMode == "none") ? "FXAA Off" : "FXAA");
                     string msaaStr = _keepMsaa ? "4x MSAA" : "1x MSAA";
-                    _gfxStatusText.Text = "Saved! (" + resStr + ", " + fpsStr + ", " + apiStr + ", " + aaStr + ", " + msaaStr + ") - applies to Builder & direct launches.";
+                    string shStr = string.IsNullOrEmpty(_shadowQuality) ? "High" : (char.ToUpper(_shadowQuality[0]) + _shadowQuality.Substring(1));
+                    _gfxStatusText.Text = "Saved! (" + resStr + ", " + fpsStr + ", " + apiStr + ", " + aaStr + ", " + msaaStr + ", Shadows: " + shStr + ") - applies to Builder & direct launches.";
                     _gfxStatusText.Foreground = B("#1C630C");
                 }
             });
@@ -2216,6 +2223,7 @@ namespace JoyRideTurboBuilder
                     else if (k == "res_scale" && (v == "1" || v == "2" || v == "3")) _resScale = v;
                     else if (k == "gpu_backend" && (v == "d3d12" || v == "vulkan")) _gpuBackend = v;
                     else if (k == "fxaa_mode" && (v == "fxaa" || v == "fxaa_extreme" || v == "none")) _fxaaMode = v;
+                    else if (k == "shadow_quality" && (v == "ultra" || v == "high" || v == "medium" || v == "low")) _shadowQuality = v;
                     else if (k == "keep_msaa") _keepMsaa = (v == "true" || v == "1");
                 }
             }
@@ -2232,6 +2240,7 @@ namespace JoyRideTurboBuilder
                 "\r\nres_scale=" + (_resScale ?? "2") +
                 "\r\ngpu_backend=" + (_gpuBackend ?? "d3d12") +
                 "\r\nfxaa_mode=" + (_fxaaMode ?? "fxaa") +
+                "\r\nshadow_quality=" + (_shadowQuality ?? "high") +
                 "\r\nkeep_msaa=" + (_keepMsaa ? "true" : "false") + "\r\n";
         }
 
@@ -2277,6 +2286,7 @@ namespace JoyRideTurboBuilder
                 sb.AppendLine("res_scale=" + (_resScale ?? "2"));
                 sb.AppendLine("gpu_backend=" + (_gpuBackend ?? "d3d12"));
                 sb.AppendLine("fxaa_mode=" + (_fxaaMode ?? "fxaa"));
+                sb.AppendLine("shadow_quality=" + (_shadowQuality ?? "high"));
                 sb.AppendLine("keep_msaa=" + (_keepMsaa ? "true" : "false"));
                 File.WriteAllText(GetControlsIniPath(), sb.ToString());
                 if (!string.IsNullOrEmpty(_outputExe) && File.Exists(_outputExe))
@@ -4301,6 +4311,7 @@ namespace JoyRideTurboBuilder
                 UseShellExecute = false
             };
             psi.EnvironmentVariables["JRT_KEEP_MSAA"] = _keepMsaa ? "1" : "0";
+            psi.EnvironmentVariables["JRT_SHADOW_QUALITY"] = _shadowQuality ?? "high";
             string modelDataDir = GetEffectiveModelDataDir();
             psi.EnvironmentVariables["JRT_VERTEX_DUMP_OUT"] = modelDataDir;
             if (!string.IsNullOrEmpty(padMap))

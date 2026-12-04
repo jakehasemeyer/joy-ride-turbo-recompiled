@@ -8,6 +8,11 @@ project(joy_ride_turbo LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Target x86-64 microarchitecture for Release builds: x86-64-v3 enables AVX2 + FMA + BMI2 + LZCNT,
+# unlocking ReXGlue's native FMA/AVX2 PPC vector math fast paths (2013+ CPUs). Pass
+# -DJRT_CPU_ARCH=x86-64-v2 to build for older pre-AVX2 CPUs.
+set(JRT_CPU_ARCH "x86-64-v3" CACHE STRING "Target x86-64 microarchitecture for Release builds")
+
 if (REXSDK_DIR)
   add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
 else ()
@@ -45,16 +50,33 @@ target_include_directories(joy_ride_turbo_common PRIVATE "${SONA_SDK_DIR}/includ
 
 if (WIN32)
   enable_language(RC)
-  add_executable(joy_ride_turbo WIN32 src/main.cpp resources/joy_ride_turbo.rc)
+  add_executable(joy_ride_turbo WIN32
+    src/main.cpp
+    src/xbox360_achievement_toast.cpp
+    resources/joy_ride_turbo.rc
+  )
 else ()
-  add_executable(joy_ride_turbo src/main.cpp)
+  add_executable(joy_ride_turbo
+    src/main.cpp
+    src/xbox360_achievement_toast.cpp
+  )
 endif ()
 
 rexglue_setup_target(joy_ride_turbo)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND JRT_CPU_ARCH)
+  foreach(_jrt_tgt joy_ride_turbo joy_ride_turbo_common joy_ride_turbo_recompiled)
+    if (TARGET ${_jrt_tgt})
+      target_compile_options(${_jrt_tgt} PRIVATE $<$<CONFIG:Release>:-march=${JRT_CPU_ARCH}>)
+    endif ()
+  endforeach()
+endif ()
 target_link_libraries(joy_ride_turbo PRIVATE
   joy_ride_turbo_common
   "${SONA_SDK_DIR}/lib/sona.lib"
 )
+if (WIN32)
+  target_link_libraries(joy_ride_turbo PRIVATE winmm windowscodecs ole32)
+endif ()
 
 if (WIN32)
   add_custom_command(TARGET joy_ride_turbo POST_BUILD

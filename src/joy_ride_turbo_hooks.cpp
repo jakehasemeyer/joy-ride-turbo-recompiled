@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -22,13 +23,26 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <mmsystem.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
 #endif
 
+#include <rex/apu/audio_system.h>
+#include <rex/logging/log_category.h>
 #include <rex/ppc/hook.h>
 
 #include "generated/default/joy_ride_turbo_funcs.h"
 
 std::atomic<double> g_jrt_target_fps{120.0};
+std::atomic<rex::apu::IAudioSystem*> g_jrt_audio_system{nullptr};
+// 0 = ultra, 1 = high, 2 = medium, 3 = low
+std::atomic<int> g_jrt_shadow_quality{1};
+// Effective host draw resolution scale (1 = 720p, 2 = 1440p, 3 = 4K).
+std::atomic<int> g_jrt_res_scale{2};
+// Opt-out (JRT_NATIVE_OFFSCREEN_SCALE=1): disable scale-aware shadow cap at 4K+.
+std::atomic<bool> g_jrt_native_offscreen_scale{false};
 
 namespace {
 
@@ -126,8 +140,189 @@ REX_EXTERN(__imp__sub_82390328);
 REX_EXTERN(__imp__sub_8230EE60);
 REX_EXTERN(__imp__sub_826F8EF0);
 REX_EXTERN(__imp__sub_82392F40);
+REX_EXTERN(__imp__sub_82714318);
 REX_EXTERN(__imp__sub_82606458);
 REX_EXTERN(__imp__sub_82BBA508);
+REX_EXTERN(__imp__sub_82E5ADD8);
+REX_EXTERN(__imp__sub_82E5AB90);
+
+// Optional audio diagnostic monitor (enabled only when JRT_AUDIO_DIAG=1).
+// Logs audio callback timing, skipped submits, NaN/Inf bursts, peak spikes, and silent cutouts.
+struct AudioDiagState {
+  bool checked = false;
+  bool enabled = false;
+  std::ofstream log;
+  std::mutex mtx;
+  Clock::time_point t0{};
+  Clock::time_point last_submit{};
+  rex::u64 cb_calls = 0;
+  rex::u64 submits = 0;
+  rex::u64 skipped_submits = 0;
+  rex::u64 total_nan_frames = 0;
+  rex::u64 total_inf_frames = 0;
+  rex::u64 total_spike_frames = 0;
+  rex::u64 total_silent_frames = 0;
+  rex::u64 total_gap_over_15ms = 0;
+  rex::u64 total_gap_over_40ms = 0;
+  rex::u32 cur_silent_run = 0;
+  rex::u32 max_silent_run = 0;
+  rex::u32 cur_nan_run = 0;
+  rex::u32 max_nan_run = 0;
+  double max_gap_ms = 0.0;
+  double max_cb_ms = 0.0;
+  float global_max_abs = 0.0f;
+  std::atomic<rex::u64> submits_before_cb{0};
+
+  void EnsureInit() {
+    if (checked) return;
+    checked = true;
+    const char* env = std::getenv("JRT_AUDIO_DIAG");
+    if (!env || std::strcmp(env, "1") != 0) return;
+    enabled = true;
+    const char* path = std::getenv("JRT_AUDIO_DIAG_LOG");
+    log.open((path && *path) ? path : "jrt_audio_diag.log", std::ios::out | std::ios::trunc);
+    t0 = Clock::now();
+    last_submit = t0;
+    if (log.is_open()) {
+      log << "=== JRT Audio Diagnostics Started ===\n";
+      log.flush();
+    }
+  }
+};
+
+AudioDiagState& GetAudioDiag() {
+  static AudioDiagState s;
+  return s;
+}
+
+REX_HOOK_RAW(sub_82E5AB90) {
+  auto& d = GetAudioDiag();
+  d.EnsureInit();
+  const rex::u32 buf_ptr = ctx.r4.u32;
+  __imp__sub_82E5AB90(ctx, base);
+  if (!d.enabled || !base || !buf_ptr) return;
+
+  const auto now = Clock::now();
+  rex::u32 nan_cnt = 0;
+  rex::u32 inf_cnt = 0;
+  float max_abs = 0.0f;
+  double sum_sq = 0.0;
+  constexpr size_t kSamples = 256 * 6;
+  for (size_t i = 0; i < kSamples; ++i) {
+    rex::u32 be = 0;
+    std::memcpy(&be, base + buf_ptr + i * 4, 4);
+    rex::u32 u = __builtin_bswap32(be);
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    if (std::isnan(f)) {
+      ++nan_cnt;
+    } else if (std::isinf(f)) {
+      ++inf_cnt;
+    } else {
+      float a = std::fabs(f);
+      if (a > max_abs) max_abs = a;
+      sum_sq += static_cast<double>(f) * static_cast<double>(f);
+    }
+  }
+  const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(kSamples)));
+  const bool is_silent = (nan_cnt == 0 && inf_cnt == 0 && max_abs < 1e-5f);
+  const bool is_spike = (max_abs > 2.0f);
+
+  std::lock_guard<std::mutex> lock(d.mtx);
+  const double elapsed = std::chrono::duration<double>(now - d.t0).count();
+  const double gap_ms = (d.submits > 0)
+                            ? std::chrono::duration<double, std::milli>(now - d.last_submit).count()
+                            : 0.0;
+  d.last_submit = now;
+  ++d.submits;
+  if (gap_ms > d.max_gap_ms) d.max_gap_ms = gap_ms;
+  if (gap_ms > 15.0) ++d.total_gap_over_15ms;
+  if (gap_ms > 40.0) ++d.total_gap_over_40ms;
+  if (max_abs > d.global_max_abs) d.global_max_abs = max_abs;
+
+  if (nan_cnt > 0) {
+    ++d.total_nan_frames;
+    ++d.cur_nan_run;
+    if (d.cur_nan_run > d.max_nan_run) d.max_nan_run = d.cur_nan_run;
+    if (d.cur_nan_run == 1 || (d.cur_nan_run % 50) == 0) {
+      d.log << "[t=" << elapsed << "s] NAN_FRAME run=" << d.cur_nan_run << " nans=" << nan_cnt
+            << "/" << kSamples << " infs=" << inf_cnt << " max=" << max_abs << "\n";
+      d.log.flush();
+    }
+  } else {
+    if (d.cur_nan_run > 0) {
+      d.log << "[t=" << elapsed << "s] NAN_END run=" << d.cur_nan_run << " ("
+            << (d.cur_nan_run * 5.333) << " ms)\n";
+      d.log.flush();
+      d.cur_nan_run = 0;
+    }
+  }
+  if (inf_cnt > 0) ++d.total_inf_frames;
+  if (is_spike) {
+    ++d.total_spike_frames;
+    if (d.total_spike_frames <= 30 || (d.total_spike_frames % 100) == 0) {
+      d.log << "[t=" << elapsed << "s] SPIKE max_abs=" << max_abs << " rms=" << rms << "\n";
+    }
+  }
+  if (is_silent) {
+    ++d.total_silent_frames;
+    ++d.cur_silent_run;
+    if (d.cur_silent_run > d.max_silent_run) d.max_silent_run = d.cur_silent_run;
+  } else {
+    if (d.cur_silent_run >= 10) {
+      d.log << "[t=" << elapsed << "s] SILENT_RUN frames=" << d.cur_silent_run << " ("
+            << (d.cur_silent_run * 5.333) << " ms) resumed rms=" << rms << "\n";
+      d.log.flush();
+    }
+    d.cur_silent_run = 0;
+  }
+  if (gap_ms > 25.0) {
+    d.log << "[t=" << elapsed << "s] SUBMIT_GAP " << gap_ms << " ms\n";
+    d.log.flush();
+  }
+  if ((d.submits % 187) == 0) {  // ~every 1.0s
+    rex::apu::AudioStats astats{};
+    if (auto* apu = g_jrt_audio_system.load(std::memory_order_relaxed)) {
+      astats = apu->GetStats();
+    }
+    d.log << "[t=" << elapsed << "s] STATS submits=" << d.submits << " skipped=" << d.skipped_submits
+          << " underruns=" << astats.underruns << " q=" << astats.queued_frames
+          << " lat=" << astats.latency_us << "us"
+          << " nan_f=" << d.total_nan_frames << " inf_f=" << d.total_inf_frames
+          << " spike_f=" << d.total_spike_frames << " silent_f=" << d.total_silent_frames
+          << " cur_sil=" << d.cur_silent_run << " max_sil=" << d.max_silent_run
+          << " gap>15=" << d.total_gap_over_15ms << " gap>40=" << d.total_gap_over_40ms
+          << " max_gap=" << d.max_gap_ms << "ms max_cb=" << d.max_cb_ms
+          << "ms rms=" << rms << " max_abs=" << max_abs << "\n";
+    d.log.flush();
+  }
+}
+
+REX_HOOK_RAW(sub_82E5ADD8) {
+  auto& d = GetAudioDiag();
+  d.EnsureInit();
+  if (!d.enabled) {
+    __imp__sub_82E5ADD8(ctx, base);
+    return;
+  }
+  const auto enter = Clock::now();
+  rex::u64 before = 0;
+  {
+    std::lock_guard<std::mutex> lock(d.mtx);
+    ++d.cb_calls;
+    before = d.submits;
+  }
+  __imp__sub_82E5ADD8(ctx, base);
+  const double cb_ms = std::chrono::duration<double, std::milli>(Clock::now() - enter).count();
+  std::lock_guard<std::mutex> lock(d.mtx);
+  if (cb_ms > d.max_cb_ms) d.max_cb_ms = cb_ms;
+  if (d.submits == before) {
+    ++d.skipped_submits;
+    const double elapsed = std::chrono::duration<double>(Clock::now() - d.t0).count();
+    d.log << "[t=" << elapsed << "s] SKIPPED_SUBMIT cb_ms=" << cb_ms << "\n";
+    d.log.flush();
+  }
+}
 
 // Hook Xbox 360 2-VBlank frame waiter (sub_82390328):
 // Always bypass so target_fps > 60 (120/144/165/240/uncapped) is never capped at refresh_rate / 2.
@@ -296,6 +491,74 @@ REX_HOOK_RAW(sub_82392F40) {
   __imp__sub_82392F40(ctx, base);
 }
 
+// Hook Shadow Map Array Texture Creator (sub_82714318) when called from
+// SceneRenderer::InitRenderTargets (return address 0x8239368C).
+// Stock Xbox 360 renders 3 cascades x 1344x1344, which scales to 3 x 4032x4032 at 4K (3x3).
+// Overrides both the array texture dimensions/slice count and SceneRenderer's m_shadowMapSize
+// (+13900) / m_shadowCascadeCount (+13904) fields cleanly for native PC Shadow Quality tiers.
+REX_HOOK_RAW(sub_82714318) {
+  if (ctx.lr == 0x8239368Cu && ctx.r31.u32 != 0 && base != nullptr) {
+    const int q = g_jrt_shadow_quality.load(std::memory_order_relaxed);
+    const int scale = std::max(1, g_jrt_res_scale.load(std::memory_order_relaxed));
+    const bool native_scale = g_jrt_native_offscreen_scale.load(std::memory_order_relaxed);
+    rex::u32 shadow_size = 0;
+    rex::u32 cascades = 0;
+    if (!native_scale && scale >= 3) {
+      // Selective shadow resolution scaling at 4K (3x3) and above: keeps host shadow maps at
+      // crisp PC resolutions (3072^2 Ultra, 2304^2 High, 1536^2 Medium, 1152^2 Low) instead of
+      // overscaling to 4032^2 / 3072^2. At High (768px guest = 480 EDRAM tiles), shadow cascades
+      // also stay completely below Main Color (base tile 720), eliminating a cross-RT transfer.
+      switch (q) {
+        case 0:  // ultra: 1024 guest -> 3072x3072 x 3 host
+          shadow_size = 1024;
+          cascades = 3;
+          break;
+        case 1:  // high: 768 guest -> 2304x2304 x 3 host
+          shadow_size = 768;
+          cascades = 3;
+          break;
+        case 2:  // medium: 512 guest -> 1536x1536 x 2 host
+          shadow_size = 512;
+          cascades = 2;
+          break;
+        case 3:  // low: 384 guest -> 1152x1152 x 2 host
+          shadow_size = 384;
+          cascades = 2;
+          break;
+        default:
+          break;
+      }
+    } else {
+      switch (q) {
+        case 1:  // high: 1024x1024 x 3 (2048^2 @ 1440p, 1024^2 @ 720p)
+          shadow_size = 1024;
+          cascades = 3;
+          break;
+        case 2:  // medium: 768x768 x 2 (1536^2 @ 1440p)
+          shadow_size = 768;
+          cascades = 2;
+          break;
+        case 3:  // low: 512x512 x 2 (1024^2 @ 1440p)
+          shadow_size = 512;
+          cascades = 2;
+          break;
+        default:  // 0 = ultra (stock 1344x1344 x 3)
+          break;
+      }
+    }
+    if (shadow_size > 0 && cascades > 0) {
+      ctx.r5.u64 = shadow_size;
+      ctx.r6.u64 = shadow_size;
+      ctx.r7.u64 = cascades;
+      const rex::u32 size_be = __builtin_bswap32(shadow_size);
+      const rex::u32 casc_be = __builtin_bswap32(cascades);
+      std::memcpy(base + ctx.r31.u32 + 13900, &size_be, 4);
+      std::memcpy(base + ctx.r31.u32 + 13904, &casc_be, 4);
+    }
+  }
+  __imp__sub_82714318(ctx, base);
+}
+
 // XAvatarInitialize (sub_82615700) is hooked in sona_avatar_bridge.cpp (360sona SDK).
 
 // Hook D3DDevice_Swap (sub_825D2E58) for precision frame pacing & optional frametime telemetry.
@@ -326,7 +589,8 @@ REX_HOOK_RAW(sub_825D2E58) {
   __imp__sub_825D2E58(ctx, base);
 
   // Precision host frame pacer aligned with the patched simulation timestep.
-  // Keeps 2D menus, 3D garage, and races locked smoothly to target_fps (default 120 FPS).
+  // Uses Windows high-resolution waitable timer (0.5ms precision, zero global timer-tick penalty)
+  // + _mm_pause() final spin so 120/144/165/240 FPS stays rock-solid with minimal CPU usage.
   if (!t.unlock_sync) {
     const double target_fps = g_jrt_target_fps.load(std::memory_order_relaxed);
     if (target_fps > 0.0) {
@@ -338,12 +602,61 @@ REX_HOOK_RAW(sub_825D2E58) {
       if (s_next_present == Clock::time_point{} || now > s_next_present + frame_period * 2) {
         s_next_present = now + frame_period;
       } else {
-        auto spin_margin = std::chrono::microseconds(1500);
-        if (s_next_present > now + spin_margin) {
-          std::this_thread::sleep_until(s_next_present - spin_margin);
+#ifdef _WIN32
+        struct WinHighResPacer {
+          HANDLE timer = nullptr;
+          bool time_period_set = false;
+          WinHighResPacer() {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+            constexpr DWORD kHighResFlag = 0x00000002;
+#else
+            constexpr DWORD kHighResFlag = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+#endif
+            timer = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_ALL_ACCESS);
+            if (!timer) {
+              timeBeginPeriod(1);
+              time_period_set = true;
+            }
+          }
+          ~WinHighResPacer() {
+            if (timer) CloseHandle(timer);
+            if (time_period_set) timeEndPeriod(1);
+          }
+          void SleepUntil(Clock::time_point deadline) const {
+            const auto rem = deadline - Clock::now();
+            if (rem <= Duration::zero()) return;
+            if (timer) {
+              const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(rem).count();
+              const LONGLONG ticks_100ns = ns / 100;
+              if (ticks_100ns > 0) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -ticks_100ns;
+                if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                  WaitForSingleObject(timer, INFINITE);
+                }
+              }
+            } else {
+              std::this_thread::sleep_until(deadline);
+            }
+          }
+        };
+        static WinHighResPacer s_pacer;
+        constexpr auto kSpinMargin = std::chrono::microseconds(450);
+        if (s_next_present > now + kSpinMargin) {
+          s_pacer.SleepUntil(s_next_present - kSpinMargin);
         }
+#else
+        constexpr auto kSpinMargin = std::chrono::microseconds(600);
+        if (s_next_present > now + kSpinMargin) {
+          std::this_thread::sleep_until(s_next_present - kSpinMargin);
+        }
+#endif
         while (Clock::now() < s_next_present) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+          _mm_pause();
+#else
           std::this_thread::yield();
+#endif
         }
         s_next_present += frame_period;
       }
